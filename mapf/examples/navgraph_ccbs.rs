@@ -805,22 +805,47 @@ fn build_angled_x_junction() -> ScenarioConfig {
     let id = |ix: i32, iy: i32| coord_to_id[&(ix, iy)];
     let agents = vec![
         // West arm -> East arm
-        AgentSpec { start_node: id(-3, 0), goal_node: id(4, 1) },
-        AgentSpec { start_node: id(-3, 1), goal_node: id(4, 0) },
+        AgentSpec {
+            start_node: id(-3, 0),
+            goal_node: id(4, 1),
+        },
+        AgentSpec {
+            start_node: id(-3, 1),
+            goal_node: id(4, 0),
+        },
         // East arm -> West arm
-        AgentSpec { start_node: id(4, 0), goal_node: id(-3, 1) },
-        AgentSpec { start_node: id(4, 1), goal_node: id(-3, 0) },
+        AgentSpec {
+            start_node: id(4, 0),
+            goal_node: id(-3, 1),
+        },
+        AgentSpec {
+            start_node: id(4, 1),
+            goal_node: id(-3, 0),
+        },
         // South arm -> North arm
-        AgentSpec { start_node: id(0, -3), goal_node: id(1, 4) },
-        AgentSpec { start_node: id(1, -3), goal_node: id(0, 4) },
+        AgentSpec {
+            start_node: id(0, -3),
+            goal_node: id(1, 4),
+        },
+        AgentSpec {
+            start_node: id(1, -3),
+            goal_node: id(0, 4),
+        },
         // North arm -> South arm
-        AgentSpec { start_node: id(0, 4), goal_node: id(1, -3) },
-        AgentSpec { start_node: id(1, 4), goal_node: id(0, -3) },
+        AgentSpec {
+            start_node: id(0, 4),
+            goal_node: id(1, -3),
+        },
+        AgentSpec {
+            start_node: id(1, 4),
+            goal_node: id(0, -3),
+        },
     ];
 
     ScenarioConfig {
         name: "angled_x_junction".into(),
-        description: "45-deg rotated 2-lane X-junction (28 polygons, 8 agents swapping diagonally)".into(),
+        description: "45-deg rotated 2-lane X-junction (28 polygons, 8 agents swapping diagonally)"
+            .into(),
         nav_graph: nav,
         agents,
         robot_radius: 0.45,
@@ -885,19 +910,44 @@ fn build_hop_count_trap() -> ScenarioConfig {
     nav.add_edge(u_right, e01);
 
     let agents = vec![
-        AgentSpec { start_node: w00, goal_node: e11 },
-        AgentSpec { start_node: w01, goal_node: e10 },
-        AgentSpec { start_node: w10, goal_node: e01 },
-        AgentSpec { start_node: w11, goal_node: e00 },
-        AgentSpec { start_node: e00, goal_node: w11 },
-        AgentSpec { start_node: e01, goal_node: w10 },
-        AgentSpec { start_node: e10, goal_node: w01 },
-        AgentSpec { start_node: e11, goal_node: w00 },
+        AgentSpec {
+            start_node: w00,
+            goal_node: e11,
+        },
+        AgentSpec {
+            start_node: w01,
+            goal_node: e10,
+        },
+        AgentSpec {
+            start_node: w10,
+            goal_node: e01,
+        },
+        AgentSpec {
+            start_node: w11,
+            goal_node: e00,
+        },
+        AgentSpec {
+            start_node: e00,
+            goal_node: w11,
+        },
+        AgentSpec {
+            start_node: e01,
+            goal_node: w10,
+        },
+        AgentSpec {
+            start_node: e10,
+            goal_node: w01,
+        },
+        AgentSpec {
+            start_node: e11,
+            goal_node: w00,
+        },
     ];
 
     ScenarioConfig {
         name: "hop_count_trap".into(),
-        description: "8-agent East-West swap: 7-hop 12m corridor vs 4-hop 36m giant-polygon loop".into(),
+        description: "8-agent East-West swap: 7-hop 12m corridor vs 4-hop 36m giant-polygon loop"
+            .into(),
         nav_graph: nav,
         agents,
         robot_radius: 0.45,
@@ -972,7 +1022,8 @@ fn build_highway_12_agents() -> ScenarioConfig {
 
     ScenarioConfig {
         name: "highway_12_agents".into(),
-        description: "3x11 variable-width highway with 12 drop-off bays (45 polygons, 12 agents)".into(),
+        description: "3x11 variable-width highway with 12 drop-off bays (45 polygons, 12 agents)"
+            .into(),
         nav_graph: nav,
         agents,
         robot_radius: 0.45,
@@ -1049,14 +1100,38 @@ fn build_multi_room_loop() -> ScenarioConfig {
     nav.add_edge(se_corr, s_tri_e);
 
     let agents = vec![
-        AgentSpec { start_node: w_north, goal_node: e_south },
-        AgentSpec { start_node: w_south, goal_node: e_north },
-        AgentSpec { start_node: e_north, goal_node: w_south },
-        AgentSpec { start_node: e_south, goal_node: w_north },
-        AgentSpec { start_node: n_west, goal_node: s_tri_e },
-        AgentSpec { start_node: n_east, goal_node: s_tri_w },
-        AgentSpec { start_node: s_tri_w, goal_node: n_east },
-        AgentSpec { start_node: s_tri_e, goal_node: n_west },
+        AgentSpec {
+            start_node: w_north,
+            goal_node: e_south,
+        },
+        AgentSpec {
+            start_node: w_south,
+            goal_node: e_north,
+        },
+        AgentSpec {
+            start_node: e_north,
+            goal_node: w_south,
+        },
+        AgentSpec {
+            start_node: e_south,
+            goal_node: w_north,
+        },
+        AgentSpec {
+            start_node: n_west,
+            goal_node: s_tri_e,
+        },
+        AgentSpec {
+            start_node: n_east,
+            goal_node: s_tri_w,
+        },
+        AgentSpec {
+            start_node: s_tri_w,
+            goal_node: n_east,
+        },
+        AgentSpec {
+            start_node: s_tri_e,
+            goal_node: n_west,
+        },
     ];
 
     ScenarioConfig {
