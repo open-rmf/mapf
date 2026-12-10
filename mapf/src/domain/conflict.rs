@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
-*/
+ */
 
 /// Create an action that extrapolates from an initial state to a target while
 /// avoiding conflicts with the environment.

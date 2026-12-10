@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
-*/
+ */
 
 /// A trait for domains whose states can be "closed" meaning it is possible to
 /// identify when a state is being repeated in a search and prune that state

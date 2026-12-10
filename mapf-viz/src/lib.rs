@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
-*/
+ */
 
 pub mod spatial_canvas;
 pub use spatial_canvas::SpatialCanvasProgram;
