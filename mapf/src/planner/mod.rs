@@ -19,7 +19,7 @@ pub mod search;
 pub use search::{AbstractSearch, Search};
 
 pub mod halt;
-pub use halt::Halt;
+pub use halt::{Cancellation, Halt};
 
 use crate::{
     algorithm::{Coherent, Solvable},
