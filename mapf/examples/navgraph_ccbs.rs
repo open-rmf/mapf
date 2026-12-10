@@ -158,13 +158,17 @@ impl NavGraph {
         ])
     }
 
+    /// Add a one-way (directed) edge `from -> to`.
+    fn add_directed_edge(&mut self, from: usize, to: usize) {
+        if !self.connections[from].contains(&to) {
+            self.connections[from].push(to);
+        }
+    }
+
+    /// Add a bidirectional (undirected) edge `u <-> v`.
     fn add_edge(&mut self, u: usize, v: usize) {
-        if !self.connections[u].contains(&v) {
-            self.connections[u].push(v);
-        }
-        if !self.connections[v].contains(&u) {
-            self.connections[v].push(u);
-        }
+        self.add_directed_edge(u, v);
+        self.add_directed_edge(v, u);
     }
 
     fn bounds(&self) -> Option<((f64, f64), (f64, f64))> {
@@ -1149,12 +1153,105 @@ fn build_multi_room_loop() -> ScenarioConfig {
     }
 }
 
+/// 5. One-Way Divided Highway Loop with Bays (18 polygons, 6 agents).
+/// Demonstrates directed edges in `SimpleGraph` / `SippSE2`: the south lane is strictly
+/// eastbound, the north lane is strictly westbound, and the ends are one-way turnarounds.
+/// Agents whose goal lies "upstream" on the same lane must loop around rather than travel
+/// against traffic. (Note: Free-Space CCBS uses an undirected occupancy grid and ignores
+/// lane directionality.)
+fn build_one_way_loop() -> ScenarioConfig {
+    let mut nav = NavGraph::default();
+    let s = 2.0_f64;
+    let cols = 6usize;
+
+    // Two parallel lanes:
+    //   south[col] (y in [0, 2]): strictly eastbound (col -> col + 1)
+    //   north[col] (y in [2, 4]): strictly westbound (col -> col - 1)
+    let mut south = Vec::with_capacity(cols);
+    let mut north = Vec::with_capacity(cols);
+    for col in 0..cols {
+        let x = col as f64 * s;
+        south.push(nav.add_rectangle(x, 0.0, s, s));
+        north.push(nav.add_rectangle(x, s, s, s));
+    }
+
+    for col in 0..(cols - 1) {
+        nav.add_directed_edge(south[col], south[col + 1]); // eastbound
+        nav.add_directed_edge(north[col + 1], north[col]); // westbound
+    }
+    // Directed end turnarounds forming a counter-clockwise traffic loop
+    nav.add_directed_edge(south[cols - 1], north[cols - 1]); // east turnaround (S -> N)
+    nav.add_directed_edge(north[0], south[0]); // west turnaround (N -> S)
+
+    // Bidirectional drop-off bays off the lanes and ends
+    let w_bay = nav.add_rectangle(-s, 0.0, s, s);
+    let e_bay = nav.add_rectangle(cols as f64 * s, s, s, s);
+    let s_bay_1 = nav.add_rectangle(1.0 * s, -s, s, s);
+    let s_bay_2 = nav.add_rectangle(4.0 * s, -s, s, s);
+    let n_bay_1 = nav.add_rectangle(1.0 * s, 2.0 * s, s, s);
+    let n_bay_2 = nav.add_rectangle(4.0 * s, 2.0 * s, s, s);
+
+    nav.add_edge(w_bay, south[0]);
+    nav.add_edge(e_bay, north[cols - 1]);
+    nav.add_edge(s_bay_1, south[1]);
+    nav.add_edge(s_bay_2, south[4]);
+    nav.add_edge(n_bay_1, north[1]);
+    nav.add_edge(n_bay_2, north[4]);
+
+    let agents = vec![
+        // Must loop east -> north -> west -> south to reach upstream bay s_bay_1
+        AgentSpec {
+            start_node: s_bay_2,
+            goal_node: s_bay_1,
+        },
+        // Must loop west -> south -> east -> north to reach upstream bay n_bay_2
+        AgentSpec {
+            start_node: n_bay_1,
+            goal_node: n_bay_2,
+        },
+        // Natural flow along the one-way lanes
+        AgentSpec {
+            start_node: w_bay,
+            goal_node: e_bay,
+        },
+        AgentSpec {
+            start_node: e_bay,
+            goal_node: w_bay,
+        },
+        AgentSpec {
+            start_node: s_bay_1,
+            goal_node: n_bay_1,
+        },
+        AgentSpec {
+            start_node: n_bay_2,
+            goal_node: s_bay_2,
+        },
+    ];
+
+    ScenarioConfig {
+        name: "one_way_loop".into(),
+        description:
+            "One-way divided highway loop with directed lanes & turnarounds (18 polygons, 6 agents)"
+                .into(),
+        nav_graph: nav,
+        agents,
+        robot_radius: 0.45,
+        robot_speed: 1.0,
+        robot_spin_deg_per_sec: 180.0,
+        free_space_cell_size: 1.0,
+        max_cbs_nodes: 500,
+        negotiate_queue_limit: Some(5000),
+        cbs_focal_weight: 1.2,
+    }
+}
+
 fn default_scenarios() -> Vec<ScenarioConfig> {
     vec![
         build_angled_x_junction(),
         build_hop_count_trap(),
         build_highway_12_agents(),
         build_multi_room_loop(),
+        build_one_way_loop(),
     ]
 }
 
