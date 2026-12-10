@@ -1,33 +1,22 @@
 use mapf::{
-    algorithm::{
-        path::{DecisionRange, MetaTrajectory},
-        AStarConnect, SearchStatus,
-    },
-    domain::{Configurable, Cost},
     graph::{occupancy::Cell, SharedGraph, SimpleGraph},
     motion::{
-        have_conflict,
-        r2::{Point, Positioned, WaypointR2},
-        se2::{DifferentialDriveLineFollow, GoalSE2, Orientation, StartSE2, WaypointSE2},
-        trajectory::TrajectoryIter,
-        BoundingBox, CcbsConstraint, CcbsEnvironment, CircularProfile, Duration,
-        DynamicCircularObstacle, DynamicEnvironment, TimePoint, Timed, TravelEffortCost,
+        r2::{Point, Positioned},
+        se2::{DifferentialDriveLineFollow, GoalSE2, Orientation, StartSE2},
+        CircularProfile, TimePoint,
     },
-    negotiation::{negotiate, Agent as RmfAgent, Scenario as RmfScenario},
-    planner::{halt::QueueLengthLimit, Planner},
-    premade::{SippSE2, StateSippSE2},
+    negotiation::{
+        negotiate, negotiate_graph, Agent as RmfAgent, NegotiationAgent, NegotiationError,
+        NegotiationOptions, Scenario as RmfScenario,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    cmp::Ordering,
     collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
     time::Instant,
 };
-
-type NavMetaTrajectory = MetaTrajectory<WaypointSE2, StateSippSE2<usize>>;
 
 // ---------------------------------------------------------------------------
 // Polygonal Navigation Graph
@@ -309,218 +298,6 @@ fn nav_graph_to_free_space_scenario(cfg: &ScenarioConfig) -> RmfScenario {
 // CCBS Solver over NavGraph (SimpleGraph<Point, ()> + SippSE2)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-struct Proposal {
-    meta: NavMetaTrajectory,
-    cost: Cost<f64>,
-}
-
-#[derive(Clone)]
-struct Conflict {
-    agent_a: usize,
-    range_a: DecisionRange<StateSippSE2<usize>>,
-    agent_b: usize,
-    range_b: DecisionRange<StateSippSE2<usize>>,
-    time: TimePoint,
-}
-
-fn find_spillover_conflict(
-    iter_a: TrajectoryIter<WaypointSE2>,
-    profile_a: &CircularProfile,
-    wp_b: WaypointSE2,
-    profile_b: &CircularProfile,
-    trailing: bool,
-) -> Option<(usize, TimePoint)> {
-    let bb_b = BoundingBox::for_point(wp_b.point()).inflated_by(profile_b.footprint_radius());
-    let wp_b: WaypointR2 = wp_b.into();
-    let conflict_dist_sq = profile_a.conflict_distance_squared_for(profile_b);
-
-    for (i_a, [wp0_a, wp1_a]) in iter_a.pairs().enumerate() {
-        let wp0_a: WaypointR2 = wp0_a.into();
-        let wp1_a: WaypointR2 = wp1_a.into();
-
-        if trailing {
-            if wp1_a.time < wp_b.time {
-                continue;
-            }
-        } else if wp_b.time < wp0_a.time {
-            break;
-        }
-
-        let (wp0_b, wp1_b) = if trailing {
-            (wp_b, wp_b.with_time(wp1_a.time))
-        } else {
-            (wp_b.with_time(wp0_a.time), wp_b)
-        };
-
-        let t = if trailing { wp1_a.time } else { wp0_a.time };
-        if have_conflict(
-            (&wp0_a, &wp1_a),
-            None,
-            profile_a,
-            (&wp0_b, &wp1_b),
-            Some(bb_b),
-            profile_b,
-            conflict_dist_sq,
-        ) {
-            return Some((i_a, t));
-        }
-    }
-
-    None
-}
-
-fn find_pair_conflict(
-    mt_a: &NavMetaTrajectory,
-    profile_a: &CircularProfile,
-    mt_b: &NavMetaTrajectory,
-    profile_b: &CircularProfile,
-) -> Option<(
-    DecisionRange<StateSippSE2<usize>>,
-    DecisionRange<StateSippSE2<usize>>,
-)> {
-    let conflict_dist_sq = profile_a.conflict_distance_squared_for(profile_b);
-    let mut iter_a = mt_a.trajectory.iter().pairs().enumerate();
-    let mut iter_b = mt_b.trajectory.iter().pairs().enumerate();
-    let mut next_a = iter_a.next();
-    let mut next_b = iter_b.next();
-    let mut bb_a = None;
-    let mut bb_b = None;
-
-    while let (Some((i_a, [wp0_a, wp1_a])), Some((i_b, [wp0_b, wp1_b]))) = (next_a, next_b) {
-        if wp1_a.time <= wp0_b.time {
-            bb_a = None;
-            next_a = iter_a.next();
-            continue;
-        }
-        if wp1_b.time <= wp0_a.time {
-            bb_b = None;
-            next_b = iter_b.next();
-            continue;
-        }
-
-        let wp0_a: WaypointR2 = wp0_a.into();
-        let wp1_a: WaypointR2 = wp1_a.into();
-        let wp0_b: WaypointR2 = wp0_b.into();
-        let wp1_b: WaypointR2 = wp1_b.into();
-
-        if bb_a.is_none() {
-            bb_a = Some(BoundingBox::for_line(profile_a, &wp0_a, &wp1_a));
-        }
-        if bb_b.is_none() {
-            bb_b = Some(BoundingBox::for_line(profile_b, &wp0_b, &wp1_b));
-        }
-
-        if have_conflict(
-            (&wp0_a, &wp1_a),
-            bb_a,
-            profile_a,
-            (&wp0_b, &wp1_b),
-            bb_b,
-            profile_b,
-            conflict_dist_sq,
-        ) {
-            return Some((mt_a.get_decision_range(i_a), mt_b.get_decision_range(i_b)));
-        }
-
-        if wp1_a.time < wp1_b.time {
-            bb_a = None;
-            next_a = iter_a.next();
-        } else {
-            bb_b = None;
-            next_b = iter_b.next();
-        }
-    }
-
-    if mt_b.trajectory.finish_motion_time() < mt_a.trajectory.finish_motion_time() {
-        let wp_b = *mt_b.trajectory.finish_motion();
-        if let Some((i_a, tf)) =
-            find_spillover_conflict(mt_a.trajectory.iter(), profile_a, wp_b, profile_b, true)
-        {
-            return Some((
-                mt_a.get_decision_range(i_a),
-                DecisionRange::After(mt_b.final_state, tf),
-            ));
-        }
-    } else if mt_a.trajectory.finish_motion_time() < mt_b.trajectory.finish_motion_time() {
-        let wp_a = *mt_a.trajectory.finish_motion();
-        if let Some((i_b, tf)) =
-            find_spillover_conflict(mt_b.trajectory.iter(), profile_b, wp_a, profile_a, true)
-        {
-            return Some((
-                DecisionRange::After(mt_a.final_state, tf),
-                mt_b.get_decision_range(i_b),
-            ));
-        }
-    }
-
-    None
-}
-
-fn find_earliest_conflict(
-    proposals: &HashMap<usize, Proposal>,
-    profiles: &[CircularProfile],
-) -> Option<Conflict> {
-    let mut earliest: Option<Conflict> = None;
-    let n = profiles.len();
-    for a in 0..n {
-        for b in (a + 1)..n {
-            if let Some((range_a, range_b)) = find_pair_conflict(
-                &proposals[&a].meta,
-                &profiles[a],
-                &proposals[&b].meta,
-                &profiles[b],
-            ) {
-                let t = range_a
-                    .initial_state()
-                    .time()
-                    .min(range_b.initial_state().time());
-                let replace = earliest.as_ref().map_or(true, |c| t < c.time);
-                if replace {
-                    earliest = Some(Conflict {
-                        agent_a: a,
-                        range_a,
-                        agent_b: b,
-                        range_b,
-                        time: t,
-                    });
-                }
-            }
-        }
-    }
-    earliest
-}
-
-struct CbsNode {
-    cost: f64,
-    num_conflicts: usize,
-    proposals: HashMap<usize, Proposal>,
-    environment: CcbsEnvironment<WaypointSE2, usize>,
-}
-
-fn count_all_conflicts(
-    proposals: &HashMap<usize, Proposal>,
-    profiles: &[CircularProfile],
-) -> usize {
-    let mut count = 0;
-    let n = profiles.len();
-    for a in 0..n {
-        for b in (a + 1)..n {
-            if find_pair_conflict(
-                &proposals[&a].meta,
-                &profiles[a],
-                &proposals[&b].meta,
-                &profiles[b],
-            )
-            .is_some()
-            {
-                count += 1;
-            }
-        }
-    }
-    count
-}
-
 struct CcbsResult {
     nodes_expanded: usize,
     makespan_s: f64,
@@ -530,218 +307,65 @@ struct CcbsResult {
 
 fn solve_ccbs_on_nav_graph(cfg: &ScenarioConfig) -> Option<CcbsResult> {
     let graph = SharedGraph::new(nav_graph_to_simple_graph(&cfg.nav_graph));
-    let n_agents = cfg.agents.len();
     let profile = CircularProfile::new(cfg.robot_radius, 0.0, 0.0).ok()?;
-    let profiles = vec![profile; n_agents];
     let spin = cfg.robot_spin_deg_per_sec.to_radians();
+    let extrapolator = DifferentialDriveLineFollow::new(cfg.robot_speed, spin).ok()?;
 
-    let planners: Vec<_> = (0..n_agents)
-        .map(|_| {
-            let env = Arc::new(CcbsEnvironment::new(Arc::new(DynamicEnvironment::new(
-                profile,
-            ))));
-            let extrapolator = DifferentialDriveLineFollow::new(cfg.robot_speed, spin).unwrap();
-            let weight = TravelEffortCost::default();
-            Planner::new(AStarConnect(
-                SippSE2::new_sipp_se2(graph.clone(), graph.clone(), extrapolator, env, weight)
-                    .unwrap(),
-            ))
-            .with_halting(QueueLengthLimit(Some(20_000)))
-        })
-        .collect();
-
-    let starts: Vec<StartSE2<usize>> = cfg
+    let agents: Vec<_> = cfg
         .agents
         .iter()
-        .map(|a| StartSE2 {
-            time: TimePoint::zero(),
-            key: a.start_node,
-            orientation: Orientation::from_angle(0.0),
-        })
-        .collect();
-    let goals: Vec<GoalSE2<usize>> = cfg
-        .agents
-        .iter()
-        .map(|a| GoalSE2::new(a.goal_node))
-        .collect();
-
-    let mut root_proposals = HashMap::new();
-    let mut root_cost = 0.0;
-    for i in 0..n_agents {
-        let sol = planners[i]
-            .plan(starts[i], goals[i])
-            .ok()?
-            .solve()
-            .ok()?
-            .solution()?;
-        let mt = sol
-            .make_trajectory_or_hold(Duration::from_secs(1))
-            .ok()?
-            .with_indefinite_finish_time(true);
-        root_cost += sol.total_cost.0;
-        root_proposals.insert(
-            i,
-            Proposal {
-                meta: mt,
-                cost: sol.total_cost,
-            },
-        );
-    }
-
-    let base_env = Arc::new(DynamicEnvironment::new(
-        CircularProfile::new(0.0, 0.0, 0.0).unwrap(),
-    ));
-    let root_conflicts = count_all_conflicts(&root_proposals, &profiles);
-    let mut open: Vec<CbsNode> = vec![CbsNode {
-        cost: root_cost,
-        num_conflicts: root_conflicts,
-        proposals: root_proposals,
-        environment: CcbsEnvironment::new(base_env),
-    }];
-
-    let focal_weight = cfg.cbs_focal_weight.max(1.0);
-    let mut nodes_expanded = 0;
-    while !open.is_empty() {
-        // Focal selection: pick minimum-conflict node within `focal_weight * min_cost`.
-        let min_cost = open.iter().map(|n| n.cost).fold(f64::INFINITY, f64::min);
-        let threshold = min_cost * focal_weight;
-        let best_idx = open
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| n.cost <= threshold + 1e-9)
-            .min_by(|(_, a), (_, b)| {
-                a.num_conflicts
-                    .cmp(&b.num_conflicts)
-                    .then_with(|| a.cost.partial_cmp(&b.cost).unwrap_or(Ordering::Equal))
-            })
-            .map(|(idx, _)| idx)
-            .unwrap_or(0);
-        let node = open.swap_remove(best_idx);
-
-        nodes_expanded += 1;
-        if nodes_expanded > cfg.max_cbs_nodes {
-            return None;
-        }
-
-        let Some(conflict) = find_earliest_conflict(&node.proposals, &profiles) else {
-            let trajectories: Vec<&NavMetaTrajectory> =
-                (0..n_agents).map(|i| &node.proposals[&i].meta).collect();
-            let makespan_s = trajectories
-                .iter()
-                .map(|mt| mt.trajectory.finish_motion_time().as_secs_f64())
-                .fold(0.0_f64, f64::max);
-            let sum_of_costs_s: f64 = trajectories
-                .iter()
-                .map(|mt| mt.trajectory.finish_motion_time().as_secs_f64())
-                .sum();
-            let total_path_length: f64 = trajectories
-                .iter()
-                .map(|mt| {
-                    mt.trajectory
-                        .iter()
-                        .pairs()
-                        .map(|[a, b]| (b.point() - a.point()).norm())
-                        .sum::<f64>()
-                })
-                .sum();
-            return Some(CcbsResult {
-                nodes_expanded,
-                makespan_s,
-                sum_of_costs_s,
-                total_path_length,
-            });
-        };
-
-        let finish_time = node
-            .proposals
-            .values()
-            .map(|p| p.meta.trajectory.finish_motion_time())
-            .max()
-            .unwrap_or_else(TimePoint::zero);
-
-        for (concede_agent, concede_range, other_agent, other_range) in [
-            (
-                conflict.agent_a,
-                conflict.range_a,
-                conflict.agent_b,
-                conflict.range_b,
-            ),
-            (
-                conflict.agent_b,
-                conflict.range_b,
-                conflict.agent_a,
-                conflict.range_a,
-            ),
-        ] {
-            let mut env = node.environment.clone();
-            let env_constraint = CcbsConstraint {
-                obstacle: DynamicCircularObstacle::new(profiles[other_agent]).with_trajectory(
-                    Some(
-                        node.proposals[&other_agent]
-                            .meta
-                            .get_trajectory_segment(&other_range),
-                    ),
-                ),
-                mask: other_agent,
-            };
-
-            match concede_range {
-                DecisionRange::Before(s, _) | DecisionRange::After(s, _) => {
-                    env.insert_constraint((s.key.vertex, s.key.vertex), env_constraint);
-                }
-                DecisionRange::Between(range) => {
-                    env.insert_constraint(
-                        (range[0].state.key.vertex, range[1].state.key.vertex),
-                        env_constraint,
-                    );
-                }
-            }
-
-            env.overlay_profile(profiles[concede_agent]);
-            env.set_mask(Some(concede_agent));
-
-            let Ok(mut search) = planners[concede_agent]
-                .clone()
-                .configure(|cfg| cfg.modify_environment(|_| Ok(env.clone())))
-                .unwrap()
-                .plan(
-                    starts[concede_agent],
-                    goals[concede_agent].with_minimum_time(Some(finish_time)),
-                )
-            else {
-                continue;
-            };
-
-            let Ok(SearchStatus::Solved(sol)) = search.solve() else {
-                continue;
-            };
-
-            let Ok(mt) = sol.make_trajectory_or_hold::<WaypointSE2>(Duration::from_secs(1)) else {
-                continue;
-            };
-            let mt = mt.with_indefinite_finish_time(true);
-
-            let mut next_proposals = node.proposals.clone();
-            next_proposals.insert(
-                concede_agent,
-                Proposal {
-                    meta: mt,
-                    cost: sol.total_cost,
+        .enumerate()
+        .map(|(i, a)| {
+            NegotiationAgent::new(
+                format!("agent_{i}"),
+                graph.clone(),
+                StartSE2 {
+                    time: TimePoint::zero(),
+                    key: a.start_node,
+                    orientation: Orientation::from_angle(0.0),
                 },
-            );
-            let next_cost: f64 = next_proposals.values().map(|p| p.cost.0).sum();
-            let next_conflicts = count_all_conflicts(&next_proposals, &profiles);
+                GoalSE2::new(a.goal_node),
+                profile,
+                extrapolator,
+            )
+        })
+        .collect();
 
-            open.push(CbsNode {
-                cost: next_cost,
-                num_conflicts: next_conflicts,
-                proposals: next_proposals,
-                environment: env,
-            });
-        }
-    }
+    let options = NegotiationOptions::default()
+        .with_queue_length_limit(Some(20_000))
+        .with_focal_weight(cfg.cbs_focal_weight)
+        .with_max_iterations(cfg.max_cbs_nodes);
 
-    None
+    let (sol_node, arena, _name_map) = negotiate_graph(&agents, &options).ok()?;
+    let makespan_s = sol_node
+        .proposals
+        .values()
+        .map(|p| p.meta.trajectory.finish_motion_time().as_secs_f64())
+        .fold(0.0_f64, f64::max);
+    let sum_of_costs_s: f64 = sol_node
+        .proposals
+        .values()
+        .map(|p| p.meta.trajectory.finish_motion_time().as_secs_f64())
+        .sum();
+    let total_path_length: f64 = sol_node
+        .proposals
+        .values()
+        .map(|p| {
+            p.meta
+                .trajectory
+                .iter()
+                .pairs()
+                .map(|[a, b]| (b.point() - a.point()).norm())
+                .sum::<f64>()
+        })
+        .sum();
+
+    Some(CcbsResult {
+        nodes_expanded: arena.len(),
+        makespan_s,
+        sum_of_costs_s,
+        total_path_length,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1384,11 +1008,10 @@ fn run_scenario(cfg: &ScenarioConfig) -> Vec<Row> {
         }
         Err(e) => {
             let err_short = match &e {
-                mapf::negotiation::NegotiationError::ConflictingEndpoints(_) => {
-                    "ConflictingEndpoints"
-                }
-                mapf::negotiation::NegotiationError::PlanningImpossible(_) => "PlanningImpossible",
-                mapf::negotiation::NegotiationError::PlanningFailed(_) => "PlanningFailed",
+                NegotiationError::ConflictingEndpoints(_) => "ConflictingEndpoints",
+                NegotiationError::PlanningImpossible(_) => "PlanningImpossible",
+                NegotiationError::PlanningFailed(_) => "PlanningFailed",
+                NegotiationError::Cancelled => "Cancelled",
             };
             println!(
                 "  [Free-Space CCBS]    FAIL ({}) in {:.2} ms (cell={:.2}m)",

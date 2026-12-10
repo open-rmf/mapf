@@ -21,37 +21,187 @@ pub use scenario::*;
 use crate::{
     algorithm::{
         path::{DecisionRange, MetaTrajectory},
-        AStarConnect, QueueLength, SearchStatus,
+        AStarConnect, SearchStatus,
     },
-    domain::{ClosedStatus, Configurable, Cost},
-    error::ThisError,
-    graph::{occupancy::*, SharedGraph},
+    domain::{ClosedStatus, Configurable, Cost, Key, Reversible},
+    error::{StdError, ThisError},
+    graph::{occupancy::*, Graph, SharedGraph},
     motion::{
         have_conflict,
         r2::{Positioned, WaypointR2},
-        se2::{DifferentialDriveLineFollow, WaypointSE2},
+        se2::{DifferentialDriveLineFollow, GoalSE2, MaybeOriented, StartSE2, WaypointSE2},
         trajectory::TrajectoryIter,
         BoundingBox, CcbsConstraint, CcbsEnvironment, CircularProfile, Duration,
-        DynamicCircularObstacle, DynamicEnvironment, TimePoint, Timed, TravelEffortCost,
+        DynamicCircularObstacle, DynamicEnvironment, SpeedLimiter, TimePoint, Timed,
+        TravelEffortCost,
     },
-    planner::{halt::QueueLengthLimit, Planner},
+    planner::{
+        halt::{Cancellation, QueueLengthLimit},
+        Planner,
+    },
     premade::{SippSE2, StateSippSE2},
     util::triangular_for,
 };
 use std::{
+    borrow::Borrow,
     cmp::Reverse,
     collections::{BTreeSet, HashMap, HashSet},
+    fmt::Debug,
+    hash::Hash,
     sync::Arc,
 };
 
 #[derive(Debug, ThisError)]
-pub enum NegotiationError {
+pub enum NegotiationError<K = Cell> {
     #[error("Some endpoints have a conflict:\n{0:?}")]
     ConflictingEndpoints(HashMap<String, String>),
     #[error("It was impossible to find a basic plan for {0}")]
     PlanningImpossible(String),
     #[error("A solution might have been possible, but we failed to find it")]
-    PlanningFailed((Vec<NegotiationNode>, HashMap<usize, String>)),
+    PlanningFailed((Vec<NegotiationNode<K>>, HashMap<usize, String>)),
+    #[error("Negotiation was cancelled")]
+    Cancelled,
+}
+
+/// Specification of a single agent participating in a graph-based CCBS
+/// negotiation.
+#[derive(Clone)]
+pub struct NegotiationAgent<G, H = G>
+where
+    G: Graph,
+{
+    pub name: String,
+    pub activity_graph: SharedGraph<G>,
+    pub heuristic_graph: SharedGraph<H>,
+    pub start: StartSE2<G::Key>,
+    pub goal: GoalSE2<G::Key>,
+    pub profile: CircularProfile,
+    pub extrapolator: DifferentialDriveLineFollow,
+    pub weight: TravelEffortCost,
+}
+
+impl<G> NegotiationAgent<G, G>
+where
+    G: Graph,
+{
+    /// Construct an agent that uses the same graph for both activity expansion
+    /// and heuristic calculation, with default [`TravelEffortCost`].
+    pub fn new(
+        name: impl Into<String>,
+        graph: SharedGraph<G>,
+        start: StartSE2<G::Key>,
+        goal: GoalSE2<G::Key>,
+        profile: CircularProfile,
+        extrapolator: DifferentialDriveLineFollow,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            activity_graph: graph.clone(),
+            heuristic_graph: graph,
+            start,
+            goal,
+            profile,
+            extrapolator,
+            weight: TravelEffortCost::default(),
+        }
+    }
+}
+
+impl<G, H> NegotiationAgent<G, H>
+where
+    G: Graph,
+{
+    /// Use a separate graph for heuristic calculation.
+    pub fn with_heuristic_graph<H2>(
+        self,
+        heuristic_graph: SharedGraph<H2>,
+    ) -> NegotiationAgent<G, H2> {
+        NegotiationAgent {
+            name: self.name,
+            activity_graph: self.activity_graph,
+            heuristic_graph,
+            start: self.start,
+            goal: self.goal,
+            profile: self.profile,
+            extrapolator: self.extrapolator,
+            weight: self.weight,
+        }
+    }
+
+    /// Override the travel effort cost weights for this agent.
+    pub fn with_weight(mut self, weight: TravelEffortCost) -> Self {
+        self.weight = weight;
+        self
+    }
+}
+
+/// Configuration options for [`negotiate_graph`] and [`negotiate_with_options`].
+#[derive(Debug, Clone)]
+pub struct NegotiationOptions {
+    /// Optional queue length limit applied to each low-level SIPP search.
+    pub queue_length_limit: Option<usize>,
+    /// Focal suboptimality weight for high-level CBS (`>= 1.0`).
+    /// `1.0` performs optimal CBS; values `> 1.0` prefer lower-conflict nodes
+    /// within `focal_weight * min_cost`.
+    pub focal_weight: f64,
+    /// Maximum number of CBS node expansions per negotiation group.
+    pub max_iterations: usize,
+    /// Optional thread-safe cancellation flag checked by both the high-level
+    /// CBS loop and every low-level SIPP search.
+    pub cancellation: Option<Cancellation>,
+    /// Additional background dynamic/static obstacles that all agents must
+    /// avoid (for example, trajectories of already-committed traffic).
+    pub base_obstacles: Vec<DynamicCircularObstacle<WaypointSE2>>,
+    /// Hold duration used when an agent starts at its goal vertex.
+    pub hold_duration: Duration,
+}
+
+impl Default for NegotiationOptions {
+    fn default() -> Self {
+        Self {
+            queue_length_limit: None,
+            focal_weight: 1.0,
+            max_iterations: 1000,
+            cancellation: None,
+            base_obstacles: Vec::new(),
+            hold_duration: Duration::from_secs(1),
+        }
+    }
+}
+
+impl NegotiationOptions {
+    pub fn with_queue_length_limit(mut self, limit: Option<usize>) -> Self {
+        self.queue_length_limit = limit;
+        self
+    }
+
+    pub fn with_focal_weight(mut self, weight: f64) -> Self {
+        self.focal_weight = weight.max(1.0);
+        self
+    }
+
+    pub fn with_max_iterations(mut self, max_iterations: usize) -> Self {
+        self.max_iterations = max_iterations;
+        self
+    }
+
+    pub fn with_cancellation(mut self, cancellation: Cancellation) -> Self {
+        self.cancellation = Some(cancellation);
+        self
+    }
+
+    pub fn with_base_obstacles(
+        mut self,
+        obstacles: Vec<DynamicCircularObstacle<WaypointSE2>>,
+    ) -> Self {
+        self.base_obstacles = obstacles;
+        self
+    }
+
+    pub fn with_hold_duration(mut self, duration: Duration) -> Self {
+        self.hold_duration = duration;
+        self
+    }
 }
 
 pub fn negotiate(
@@ -59,11 +209,11 @@ pub fn negotiate(
     queue_length_limit: Option<usize>,
 ) -> Result<
     (
-        NegotiationNode,
-        Vec<NegotiationNode>,
+        NegotiationNode<Cell>,
+        Vec<NegotiationNode<Cell>>,
         HashMap<usize, String>,
     ),
-    NegotiationError,
+    NegotiationError<Cell>,
 > {
     negotiate_focal(scenario, queue_length_limit, 1.0)
 }
@@ -74,11 +224,28 @@ pub fn negotiate_focal(
     weight: f64,
 ) -> Result<
     (
-        NegotiationNode,
-        Vec<NegotiationNode>,
+        NegotiationNode<Cell>,
+        Vec<NegotiationNode<Cell>>,
         HashMap<usize, String>,
     ),
-    NegotiationError,
+    NegotiationError<Cell>,
+> {
+    let options = NegotiationOptions::default()
+        .with_queue_length_limit(queue_length_limit)
+        .with_focal_weight(weight);
+    negotiate_with_options(scenario, &options)
+}
+
+pub fn negotiate_with_options(
+    scenario: &Scenario,
+    options: &NegotiationOptions,
+) -> Result<
+    (
+        NegotiationNode<Cell>,
+        Vec<NegotiationNode<Cell>>,
+        HashMap<usize, String>,
+    ),
+    NegotiationError<Cell>,
 > {
     let cs = scenario.cell_size;
     let mut conflicts = HashMap::new();
@@ -105,17 +272,6 @@ pub fn negotiate_focal(
         return Err(NegotiationError::ConflictingEndpoints(conflicts));
     }
 
-    let (name_map, agents) = {
-        let mut name_map = HashMap::new();
-        let mut agents = Vec::new();
-        for (name, agent) in &scenario.agents {
-            name_map.insert(agents.len(), name.clone());
-            agents.push(agent.clone());
-        }
-
-        (name_map, agents)
-    };
-
     let grid = {
         let mut grid = SparseGrid::new(scenario.cell_size);
         let changes: HashMap<_, _> = scenario
@@ -127,61 +283,157 @@ pub fn negotiate_focal(
         grid
     };
 
-    let profiles: Vec<_> = agents
-        .iter()
-        .map(|a| CircularProfile::new(a.radius, 0.0, 0.0).unwrap())
-        .collect();
+    let mut agents = Vec::with_capacity(scenario.agents.len());
+    for (name, a) in &scenario.agents {
+        let profile = CircularProfile::new(a.radius, 0.0, 0.0)
+            .map_err(|err| NegotiationError::PlanningImpossible(format!("{err:?}")))?;
+        let accessibility = Arc::new(Accessibility::new(grid.clone(), a.radius));
+        let activity = SharedGraph::new(AccessibilityGraph::new(accessibility));
+        let extrapolator = DifferentialDriveLineFollow::new(a.speed, a.spin)
+            .map_err(|err| NegotiationError::PlanningImpossible(format!("{err:?}")))?;
+        agents.push(NegotiationAgent::new(
+            name.clone(),
+            activity,
+            a.make_start(),
+            a.make_goal(),
+            profile,
+            extrapolator,
+        ));
+    }
 
-    let planners = agents
-        .iter()
-        .map(|a| {
-            let profile = CircularProfile::new(a.radius, 0.0, 0.0).unwrap();
-            let accessibility = Arc::new(Accessibility::new(grid.clone(), a.radius));
-            // let visibility = Arc::new(Visibility::new(grid.clone(), a.radius));
-            // let heuristic = SharedGraph::new(VisibilityGraph::new(visibility.clone(), []));
-            // let activity = SharedGraph::new(NeighborhoodGraph::new(visibility.clone(), []));
-            let activity = SharedGraph::new(AccessibilityGraph::new(accessibility));
-            let heuristic = activity.clone();
-            let environment = Arc::new(CcbsEnvironment::new(Arc::new(DynamicEnvironment::new(
-                profile,
-            ))));
-            let extrapolator = DifferentialDriveLineFollow::new(a.speed, a.spin).unwrap();
-            let weight = TravelEffortCost::default();
+    negotiate_graph(&agents, options)
+}
 
-            Planner::new(AStarConnect(
-                SippSE2::new_sipp_se2(activity, heuristic, extrapolator, environment, weight)
-                    .unwrap(),
-            ))
-            .with_halting(QueueLengthLimit(queue_length_limit))
-        })
-        .collect::<Vec<_>>();
+/// Run Continuous-Time Conflict-Based Search (CCBS) with focal search and
+/// independence detection over an arbitrary graph type `G` (and optional
+/// heuristic graph `H`).
+///
+/// Works with any graph supported by [`SippSE2`], including
+/// [`crate::graph::SimpleGraph`] navigation graphs (`Key = usize`) and
+/// [`AccessibilityGraph`] occupancy grids (`Key = Cell`).
+pub fn negotiate_graph<G, H>(
+    agents: &[NegotiationAgent<G, H>],
+    options: &NegotiationOptions,
+) -> Result<
+    (
+        NegotiationNode<G::Key>,
+        Vec<NegotiationNode<G::Key>>,
+        HashMap<usize, String>,
+    ),
+    NegotiationError<G::Key>,
+>
+where
+    G: Graph + Clone,
+    G::Key: Key + Clone,
+    G::Vertex: Positioned + MaybeOriented + Debug,
+    G::EdgeAttributes: SpeedLimiter + Clone,
+    H: Graph<Key = G::Key> + Reversible,
+    H::Vertex: Positioned + MaybeOriented,
+    H::EdgeAttributes: SpeedLimiter + Clone,
+    H::ReversalError: StdError + Send + Sync + 'static,
+{
+    let cancel = options
+        .cancellation
+        .clone()
+        .unwrap_or_else(Cancellation::new);
+    if cancel.is_cancelled() {
+        return Err(NegotiationError::Cancelled);
+    }
 
-    let mut ideal: Vec<Proposal> = Vec::new();
-    for (i, (agent, planner)) in agents.iter().zip(planners.iter()).enumerate() {
-        let start = agent.make_start();
-        let goal = agent.make_goal();
-        let s = match match planner.plan(start, goal) {
-            Ok(search) => search,
-            Err(err) => {
-                return Err(NegotiationError::PlanningImpossible(
-                    format!("{err:?}").to_owned(),
-                ))
+    // Check for conflicting start or goal positions between pairs of agents.
+    let mut endpoint_conflicts = HashMap::new();
+    triangular_for(agents.iter(), |a, b| {
+        let min_dist_squared = a.profile.conflict_distance_squared_for(&b.profile);
+
+        if a.start.time == b.start.time {
+            if let (Some(va), Some(vb)) = (
+                a.activity_graph.vertex(&a.start.key),
+                b.activity_graph.vertex(&b.start.key),
+            ) {
+                let pa = va.borrow().point();
+                let pb = vb.borrow().point();
+                if (pa - pb).norm_squared() < min_dist_squared {
+                    endpoint_conflicts.insert(
+                        a.name.clone().min(b.name.clone()),
+                        a.name.clone().max(b.name.clone()),
+                    );
+                }
             }
         }
-        .solve()
-        .unwrap()
-        .solution()
-        {
-            Some(s) => s,
-            None => {
+
+        if let (Some(va), Some(vb)) = (
+            a.activity_graph.vertex(&a.goal.key),
+            b.activity_graph.vertex(&b.goal.key),
+        ) {
+            let pa = va.borrow().point();
+            let pb = vb.borrow().point();
+            if (pa - pb).norm_squared() < min_dist_squared {
+                endpoint_conflicts.insert(
+                    a.name.clone().min(b.name.clone()),
+                    a.name.clone().max(b.name.clone()),
+                );
+            }
+        }
+    });
+    if !endpoint_conflicts.is_empty() {
+        return Err(NegotiationError::ConflictingEndpoints(endpoint_conflicts));
+    }
+
+    let name_map: HashMap<usize, String> = agents
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (i, a.name.clone()))
+        .collect();
+
+    let profiles: Vec<CircularProfile> = agents.iter().map(|a| a.profile).collect();
+
+    let mut planners = Vec::with_capacity(agents.len());
+    for a in agents {
+        if cancel.is_cancelled() {
+            return Err(NegotiationError::Cancelled);
+        }
+        let mut dyn_env = DynamicEnvironment::new(a.profile);
+        dyn_env.obstacles.extend(options.base_obstacles.iter().cloned());
+        let environment = Arc::new(CcbsEnvironment::new(Arc::new(dyn_env)));
+        let sipp = SippSE2::new_sipp_se2(
+            a.activity_graph.clone(),
+            a.heuristic_graph.clone(),
+            a.extrapolator,
+            environment,
+            a.weight,
+        )
+        .map_err(|err| NegotiationError::PlanningImpossible(format!("{err:?}")))?;
+        planners.push(
+            Planner::new(AStarConnect(sipp))
+                .with_halting((QueueLengthLimit(options.queue_length_limit), cancel.clone())),
+        );
+    }
+
+    let mut ideal: Vec<Proposal<G::Key>> = Vec::with_capacity(agents.len());
+    for (i, (agent, planner)) in agents.iter().zip(planners.iter()).enumerate() {
+        if cancel.is_cancelled() {
+            return Err(NegotiationError::Cancelled);
+        }
+        let mut search = planner
+            .plan(agent.start.clone(), agent.goal.clone())
+            .map_err(|err| NegotiationError::PlanningImpossible(format!("{err:?}")))?;
+        let status = search
+            .solve()
+            .map_err(|err| NegotiationError::PlanningImpossible(format!("{err:?}")))?;
+        let s = match status {
+            SearchStatus::Solved(s) => s,
+            SearchStatus::Incomplete if cancel.is_cancelled() => {
+                return Err(NegotiationError::Cancelled);
+            }
+            SearchStatus::Impossible | SearchStatus::Incomplete => {
                 return Err(NegotiationError::PlanningImpossible(
                     name_map.get(&i).unwrap().clone(),
                 ));
             }
         };
         let mt = s
-            .make_trajectory_or_hold(Duration::from_secs(1))
-            .unwrap()
+            .make_trajectory_or_hold(options.hold_duration)
+            .map_err(|err| NegotiationError::PlanningImpossible(format!("{err:?}")))?
             .with_indefinite_finish_time(true);
         ideal.push(Proposal {
             meta: mt,
@@ -191,18 +443,21 @@ pub fn negotiate_focal(
 
     let (mut negotiation_of_agent, mut negotiations) = organize_negotiations(&ideal, &profiles);
 
-    let mut closer = NegotiationCloser::new();
-    let mut culled = 0;
-    let mut count = 0;
-    let mut solution_node: Option<NegotiationNode> = None;
+    let focal_weight = options.focal_weight.max(1.0);
+    let mut closer = NegotiationCloser::<G::Key>::new();
+    let mut solution_node: Option<NegotiationNode<G::Key>> = None;
     let mut arena = Vec::new();
     while !negotiations.is_empty() {
-        dbg!(count);
-        count += 1;
+        if cancel.is_cancelled() {
+            return Err(NegotiationError::Cancelled);
+        }
 
         let base_env = {
             let mut base_env =
                 DynamicEnvironment::new(CircularProfile::new(0.0, 0.0, 0.0).unwrap());
+            base_env
+                .obstacles
+                .extend(options.base_obstacles.iter().cloned());
             for i in 0..agents.len() {
                 if !negotiation_of_agent.contains_key(&i) {
                     base_env.obstacles.push(
@@ -215,7 +470,7 @@ pub fn negotiate_focal(
         };
 
         for root in negotiations.values() {
-            let mut queue: BTreeSet<QueueEntry> = BTreeSet::new();
+            let mut queue: BTreeSet<QueueEntry<G::Key>> = BTreeSet::new();
             let root = NegotiationNode::from_root(root, &ideal, base_env.clone(), arena.len());
             arena.push(root.clone());
             queue.insert(QueueEntry::new(root));
@@ -223,9 +478,11 @@ pub fn negotiate_focal(
             let mut solution = None;
             let mut iters = 0;
             while !queue.is_empty() {
-                let mut top = {
-                    let focal_weight = weight;
+                if cancel.is_cancelled() {
+                    return Err(NegotiationError::Cancelled);
+                }
 
+                let mut top = {
                     // SAFETY: We check that queue is not empty at the start of
                     // each loop.
                     let mut best_entry = queue.first().unwrap();
@@ -253,14 +510,8 @@ pub fn negotiate_focal(
                 };
 
                 iters += 1;
-                if iters % 10 == 0 {
-                    dbg!(iters);
-                }
-                if iters > 1000 {
-                    println!("Too many iterations");
-
+                if iters > options.max_iterations {
                     // Dump the remaining queue into the node history
-                    println!("Queue begins at {}", arena.len() + 1);
                     while let Some(remainder) = queue.pop_first() {
                         arena.push(remainder.node);
                     }
@@ -269,12 +520,10 @@ pub fn negotiate_focal(
                 }
 
                 if !closer.close(&top.node) {
-                    culled += 1;
-                    // println!("REDUNDANT NODE: {:?}", top.node.keys);
                     continue;
                 }
 
-                // Sort the conflicts such that we pop the the earliest conflict.
+                // Sort the conflicts such that we pop the earliest conflict.
                 // Using Reverse will put the conflicts in descending order, and
                 // then popping the last element will grab the lowest time.
                 top.node
@@ -286,15 +535,7 @@ pub fn negotiate_focal(
                     None => {
                         // There are no conflicts left, so we have found the
                         // solution for this negotiation.
-                        // solution = Some(top.node.proposals);
                         solution = Some(top.node);
-
-                        // Dump the remaining queue into the node history
-                        // println!("Queue begins at {}", arena.len() + 1);
-                        // while let Some(remainder) = queue.pop() {
-                        //     arena.push(remainder.node);
-                        // }
-
                         break;
                     }
                 };
@@ -309,10 +550,14 @@ pub fn negotiate_focal(
                     .trajectory
                     .finish_motion_time();
 
-                let segments = next_conflict.segments;
+                let segments = &next_conflict.segments;
                 for (concede, constraint) in
-                    [(segments[0], segments[1]), (segments[1], segments[0])]
+                    [(&segments[0], &segments[1]), (&segments[1], &segments[0])]
                 {
+                    if cancel.is_cancelled() {
+                        return Err(NegotiationError::Cancelled);
+                    }
+
                     let mut environment = top.node.environment.clone();
                     // Insert the new constraint on top of the previous
                     // environment
@@ -329,38 +574,21 @@ pub fn negotiate_focal(
                         mask: constraint.agent,
                     };
 
-                    match concede.range {
+                    match &concede.range {
                         DecisionRange::Before(s, _) | DecisionRange::After(s, _) => {
-                            // dbg!((concede, constraint));
                             environment.insert_constraint(
-                                (s.key.vertex, s.key.vertex),
+                                (s.key.vertex.clone(), s.key.vertex.clone()),
                                 env_constraint.clone(),
                             );
-
-                            // let mut test_env = DynamicEnvironment::new(profiles[concede.agent]);
-                            // test_env.obstacles.push(env_constraint.obstacle);
-                            // let arrivals = compute_safe_arrival_times(s.waypoint.into(), &test_env);
-                            // assert!(arrivals.len() > 1, "The obstacle should have given us an altered arrival time");
-                            // let t0 = s.waypoint.time;
-                            // let tf = arrivals.last().cloned();
-                            // NegotiationKey::new((s.key.vertex, s.key.vertex), (t0, tf), constraint.agent)
                         }
                         DecisionRange::Between(range) => {
                             environment.insert_constraint(
-                                (range[0].state.key.vertex, range[1].state.key.vertex),
+                                (
+                                    range[0].state.key.vertex.clone(),
+                                    range[1].state.key.vertex.clone(),
+                                ),
                                 env_constraint.clone(),
                             );
-                            // let mut test_env = DynamicEnvironment::new(profiles[concede.agent]);
-                            // test_env.obstacles.push(env_constraint.obstacle);
-                            // let paths = compute_safe_linear_paths(
-                            //     range[0].state.waypoint.into(),
-                            //     range[1].state.waypoint.into(),
-                            //     &test_env,
-                            // );
-                            // assert!(paths.len() <= 1, "We should only get one safe path against a conflict constraint");
-                            // let t0 = range[0].state.waypoint.time;
-                            // let tf = paths.first().map(|p| p.last().unwrap().movement().unwrap().time);
-                            // NegotiationKey::new((range[0].state.key.vertex, range[1].state.key.vertex), (t0, tf), constraint.agent)
                         }
                     };
 
@@ -373,27 +601,31 @@ pub fn negotiate_focal(
 
                     let agent = &agents[concede.agent];
                     // Replan for the conceding agent with this constraint added
-                    let mut search = planners[concede.agent]
+                    let mut search = match planners[concede.agent]
                         .clone()
                         .configure(|config| config.modify_environment(|_| Ok(environment.clone())))
                         .unwrap()
                         .plan(
-                            agent.make_start(),
-                            agent.make_goal().with_minimum_time(Some(finish_time)),
-                        )
-                        .unwrap();
+                            agent.start.clone(),
+                            agent.goal.clone().with_minimum_time(Some(finish_time)),
+                        ) {
+                        Ok(search) => search,
+                        Err(_) => {
+                            let mut failed_node = top.node.clone();
+                            failed_node.conceded = Some(concede.agent);
+                            failed_node.environment = environment;
+                            failed_node.outcome = NodeOutcome::Impossible;
+                            arena.push(failed_node);
+                            continue;
+                        }
+                    };
 
                     let solution = match search.solve().unwrap() {
                         SearchStatus::Solved(solution) => solution,
+                        SearchStatus::Incomplete if cancel.is_cancelled() => {
+                            return Err(NegotiationError::Cancelled);
+                        }
                         SearchStatus::Impossible => {
-                            println!(
-                                "The search is IMPOSSIBLE for {}! node: {}:{}, queue: {}, arena: {}",
-                                name_map[&concede.agent],
-                                top.node.id,
-                                concede.agent,
-                                search.memory().0.queue.len(),
-                                search.memory().0.arena.len(),
-                            );
                             let mut failed_node = top.node.clone();
                             failed_node.conceded = Some(concede.agent);
                             failed_node.environment = environment;
@@ -402,15 +634,6 @@ pub fn negotiate_focal(
                             continue;
                         }
                         SearchStatus::Incomplete => {
-                            println!(
-                                "The search is INCOMPLETE for {}! node: {}:{} measure: {}, queue: {}, arena: {}",
-                                name_map[&concede.agent],
-                                top.node.id,
-                                concede.agent,
-                                search.memory().queue_length(),
-                                search.memory().0.queue.len(),
-                                search.memory().0.arena.len(),
-                            );
                             let mut failed_node = top.node.clone();
                             failed_node.conceded = Some(concede.agent);
                             failed_node.environment = environment;
@@ -421,14 +644,14 @@ pub fn negotiate_focal(
                     };
 
                     let mt = solution
-                        .make_trajectory_or_hold::<WaypointSE2>(Duration::from_secs(1))
+                        .make_trajectory_or_hold::<WaypointSE2>(options.hold_duration)
                         .unwrap()
                         .with_indefinite_finish_time(true);
                     let cost = solution.total_cost;
 
                     let mut proposals = top.node.proposals.clone();
                     proposals.insert(concede.agent, Proposal { meta: mt, cost });
-                    let conflicts = reasses_conflicts(&proposals, &profiles);
+                    let conflicts = find_conflicts(&proposals, &profiles);
 
                     let node = top.node.fork(
                         conflicts,
@@ -455,7 +678,6 @@ pub fn negotiate_focal(
                 // Even better would be to queue up those nodes as backup nodes
                 // in a lower priority queue running in parallel, then use the
                 // outcome if a solution cannot be found.
-                println!("Culled {culled}");
                 return Err(NegotiationError::PlanningFailed((arena, name_map)));
             }
         }
@@ -465,15 +687,17 @@ pub fn negotiate_focal(
     }
 
     if solution_node.is_none() {
+        let mut base_env = DynamicEnvironment::new(CircularProfile::new(0.0, 0.0, 0.0).unwrap());
+        base_env
+            .obstacles
+            .extend(options.base_obstacles.iter().cloned());
         let fake = NegotiationNode::from_root(
             &Negotiation {
                 conflicts: vec![],
                 participants: vec![],
             },
             &ideal,
-            Arc::new(DynamicEnvironment::new(
-                CircularProfile::new(0.0, 0.0, 0.0).unwrap(),
-            )),
+            Arc::new(base_env),
             0,
         );
 
@@ -482,55 +706,43 @@ pub fn negotiate_focal(
 
     if let Some(node) = &mut solution_node {
         for (i, proposal) in ideal.iter().enumerate() {
-            match node.proposals.entry(i) {
-                std::collections::hash_map::Entry::Vacant(vacant) => {
-                    vacant.insert(proposal.clone());
-                }
-                _ => {}
+            if let std::collections::hash_map::Entry::Vacant(vacant) = node.proposals.entry(i) {
+                vacant.insert(proposal.clone());
             }
         }
     }
 
-    // dbg!(closer);
-
-    println!("Culled {culled}");
     Ok((solution_node.unwrap(), arena, name_map))
-    // Ok(ideal.into_iter().enumerate().map(|(i, proposal)|
-    //     (name_map.get(&i).unwrap().clone(), proposal)
-    // ).collect())
 }
 
 #[derive(Debug, Clone)]
-pub struct Proposal {
-    pub meta: MetaTrajectory<WaypointSE2, StateSippSE2<Cell>>,
+pub struct Proposal<K = Cell> {
+    pub meta: MetaTrajectory<WaypointSE2, StateSippSE2<K>>,
     pub cost: Cost<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
-pub struct NegotiationKey {
-    pub concede: (Cell, Cell, i64),
-    pub constraint: (Cell, Cell, i64),
+pub struct NegotiationKey<K = Cell> {
+    pub concede: (K, K, i64),
+    pub constraint: (K, K, i64),
     pub mask: usize,
 }
 
-impl NegotiationKey {
+impl<K: Clone> NegotiationKey<K> {
     pub fn new(
-        // concede: (Cell, Cell, TimePoint),
-        // constraint: (Cell, Cell, TimePoint),
-        concede: &DecisionRange<StateSippSE2<Cell>>,
-        constraint: &DecisionRange<StateSippSE2<Cell>>,
+        concede: &DecisionRange<StateSippSE2<K>>,
+        constraint: &DecisionRange<StateSippSE2<K>>,
         mask: usize,
     ) -> Self {
         let res = 1e3 as i64;
-        // let res = 1e7 as i64;
         let concede = (
-            concede.initial_state().key.vertex,
-            concede.final_state().key.vertex,
+            concede.initial_state().key.vertex.clone(),
+            concede.final_state().key.vertex.clone(),
             concede.initial_state().waypoint.time,
         );
         let constraint = (
-            constraint.initial_state().key.vertex,
-            constraint.final_state().key.vertex,
+            constraint.initial_state().key.vertex.clone(),
+            constraint.final_state().key.vertex.clone(),
             constraint.initial_state().waypoint.time,
         );
         Self {
@@ -546,32 +758,42 @@ impl NegotiationKey {
 }
 
 #[derive(Debug, Clone)]
-pub struct NegotiationCloser {
-    pub closed_set: HashMap<NegotiationKey, HashSet<usize>>,
+pub struct NegotiationCloser<K = Cell> {
+    pub closed_set: HashMap<NegotiationKey<K>, HashSet<usize>>,
+    node_key_counts: HashMap<usize, usize>,
 }
 
-impl NegotiationCloser {
+impl<K: Clone + Eq + Hash> Default for NegotiationCloser<K> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: Clone + Eq + Hash> NegotiationCloser<K> {
     pub fn new() -> Self {
         Self {
             closed_set: Default::default(),
+            node_key_counts: Default::default(),
         }
     }
 
-    pub fn status<'a>(&'a self, node: &NegotiationNode) -> ClosedStatus<'a, ()> {
+    pub fn status<'a>(&'a self, node: &NegotiationNode<K>) -> ClosedStatus<'a, ()> {
         let mut key_iter = node.keys.iter();
         let Some(first_key) = key_iter.next() else {
             return ClosedStatus::Open;
         };
 
-        let mut candidates: HashSet<usize> = HashSet::from_iter(
-            self.closed_set
-                .get(first_key)
-                .iter()
-                .flat_map(|x| *x)
-                .cloned(),
-        );
+        let expected_len = node.keys.len();
+        let mut candidates: HashSet<usize> = self
+            .closed_set
+            .get(first_key)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|id| self.node_key_counts.get(id) == Some(&expected_len))
+            .collect();
 
-        while let Some(next_key) = key_iter.next() {
+        for next_key in key_iter {
             if candidates.is_empty() {
                 break;
             }
@@ -589,13 +811,17 @@ impl NegotiationCloser {
         }
     }
 
-    pub fn close<'a>(&'a mut self, node: &NegotiationNode) -> bool {
+    pub fn close(&mut self, node: &NegotiationNode<K>) -> bool {
         if self.status(node).is_closed() {
             return false;
         }
 
+        self.node_key_counts.insert(node.id, node.keys.len());
         for key in &node.keys {
-            self.closed_set.entry(*key).or_default().insert(node.id);
+            self.closed_set
+                .entry(key.clone())
+                .or_default()
+                .insert(node.id);
         }
 
         true
@@ -603,17 +829,17 @@ impl NegotiationCloser {
 }
 
 #[derive(Debug, Clone)]
-pub struct NegotiationNode {
+pub struct NegotiationNode<K = Cell> {
     /// Basic info about this negotiation
-    pub negotiation: Negotiation,
+    pub negotiation: Negotiation<K>,
     /// What participant trajectories have been completed. When these are all
     /// conflict-free then we have found a solution.
-    pub proposals: HashMap<usize, Proposal>,
+    pub proposals: HashMap<usize, Proposal<K>>,
     /// The environment that was used to reach this node. The overlay contains
     /// the accumulated constraints for this node, inserted as obstacles in the
     /// overlay.
-    pub environment: CcbsEnvironment<WaypointSE2, Cell>,
-    pub keys: HashSet<NegotiationKey>,
+    pub environment: CcbsEnvironment<WaypointSE2, K>,
+    pub keys: HashSet<NegotiationKey<K>>,
     pub conceded: Option<usize>,
     pub cost: Cost<f64>,
     pub depth: usize,
@@ -629,10 +855,10 @@ pub enum NodeOutcome {
     Incomplete,
 }
 
-impl NegotiationNode {
+impl<K: Clone + Eq + Hash> NegotiationNode<K> {
     fn from_root(
-        root: &Negotiation,
-        ideal: &Vec<Proposal>,
+        root: &Negotiation<K>,
+        ideal: &[Proposal<K>],
         base_env: Arc<DynamicEnvironment<WaypointSE2>>,
         id: usize,
     ) -> Self {
@@ -665,10 +891,10 @@ impl NegotiationNode {
 
     fn fork(
         &self,
-        conflicts: Vec<Conflict>,
-        proposals: HashMap<usize, Proposal>,
-        environment: CcbsEnvironment<WaypointSE2, Cell>,
-        key: NegotiationKey,
+        conflicts: Vec<Conflict<K>>,
+        proposals: HashMap<usize, Proposal<K>>,
+        environment: CcbsEnvironment<WaypointSE2, K>,
+        key: NegotiationKey<K>,
         conceded: Option<usize>,
         id: usize,
     ) -> Self {
@@ -676,9 +902,7 @@ impl NegotiationNode {
             .values()
             .fold(Cost(0.0), |cost, proposal| cost + proposal.cost);
         let mut keys = self.keys.clone();
-        if !keys.insert(key) {
-            println!("REDUNDANT KEY IN {}: {key:?}", self.id);
-        }
+        keys.insert(key);
         NegotiationNode {
             negotiation: Negotiation {
                 conflicts,
@@ -698,23 +922,23 @@ impl NegotiationNode {
 }
 
 #[derive(Clone)]
-struct QueueEntry {
-    node: NegotiationNode,
+struct QueueEntry<K> {
+    node: NegotiationNode<K>,
 }
 
-impl PartialOrd for QueueEntry {
+impl<K> PartialOrd for QueueEntry<K> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl PartialEq for QueueEntry {
+impl<K> PartialEq for QueueEntry<K> {
     fn eq(&self, other: &Self) -> bool {
         self.node.id == other.node.id
     }
 }
 
-impl Ord for QueueEntry {
+impl<K> Ord for QueueEntry<K> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.node
             .cost
@@ -723,29 +947,38 @@ impl Ord for QueueEntry {
             .then_with(|| self.node.id.cmp(&other.node.id))
     }
 }
-impl Eq for QueueEntry {}
+impl<K> Eq for QueueEntry<K> {}
 
-impl QueueEntry {
-    fn new(node: NegotiationNode) -> Self {
+impl<K> QueueEntry<K> {
+    fn new(node: NegotiationNode<K>) -> Self {
         Self { node }
     }
 }
 
-#[derive(Debug, Default, Clone)]
-pub struct Negotiation {
+#[derive(Debug, Clone)]
+pub struct Negotiation<K = Cell> {
     /// Conflicts that were identified for this state of the negotiation
-    pub conflicts: Vec<Conflict>,
+    pub conflicts: Vec<Conflict<K>>,
     /// All agents that need to participate in the negotiation
     pub participants: Vec<usize>,
 }
 
-#[derive(Clone, Copy)]
-pub struct Conflict {
-    time: TimePoint,
-    segments: [Segment; 2],
+impl<K> Default for Negotiation<K> {
+    fn default() -> Self {
+        Self {
+            conflicts: Vec::new(),
+            participants: Vec::new(),
+        }
+    }
 }
 
-impl std::fmt::Debug for Conflict {
+#[derive(Clone, Copy)]
+pub struct Conflict<K = Cell> {
+    pub time: TimePoint,
+    pub segments: [Segment<K>; 2],
+}
+
+impl<K: Debug> std::fmt::Debug for Conflict<K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Conflict")
             .field("time", &self.time.as_secs_f64())
@@ -754,19 +987,20 @@ impl std::fmt::Debug for Conflict {
     }
 }
 
-pub type SippDecisionRange = DecisionRange<StateSippSE2<Cell>>;
-pub type DecisionRangePair = (SippDecisionRange, SippDecisionRange);
+pub type SippDecisionRange<K = Cell> = DecisionRange<StateSippSE2<K>>;
+pub type DecisionRangePair<K = Cell> = (SippDecisionRange<K>, SippDecisionRange<K>);
 
 #[derive(Debug, Clone, Copy)]
-pub struct Segment {
-    agent: usize,
-    range: SippDecisionRange,
+pub struct Segment<K = Cell> {
+    pub agent: usize,
+    pub range: SippDecisionRange<K>,
 }
 
-fn reasses_conflicts(
-    proposals: &HashMap<usize, Proposal>,
-    profiles: &Vec<CircularProfile>,
-) -> Vec<Conflict> {
+/// Find the earliest pairwise conflict for every conflicting pair of proposals.
+pub fn find_conflicts<K: Clone>(
+    proposals: &HashMap<usize, Proposal<K>>,
+    profiles: &[CircularProfile],
+) -> Vec<Conflict<K>> {
     let mut conflicts = Vec::new();
     triangular_for(
         proposals.iter().map(|(i, p)| (i, &p.meta)),
@@ -800,13 +1034,13 @@ fn reasses_conflicts(
     conflicts
 }
 
-fn organize_negotiations(
-    ideal: &Vec<Proposal>,
-    profiles: &Vec<CircularProfile>,
-) -> (HashMap<usize, usize>, HashMap<usize, Negotiation>) {
+fn organize_negotiations<K: Clone>(
+    ideal: &[Proposal<K>],
+    profiles: &[CircularProfile],
+) -> (HashMap<usize, usize>, HashMap<usize, Negotiation<K>>) {
     let mut next_conflict_id = 0;
     let mut negotiation_of_agent: HashMap<usize, usize> = HashMap::new();
-    let mut negotiations: HashMap<usize, Negotiation> = HashMap::new();
+    let mut negotiations: HashMap<usize, Negotiation<K>> = HashMap::new();
     triangular_for(
         ideal
             .iter()
@@ -889,12 +1123,12 @@ fn organize_negotiations(
     (negotiation_of_agent, negotiations)
 }
 
-fn reconsider_negotiations(
-    base: &Vec<Proposal>,
-    profiles: &Vec<CircularProfile>,
+fn reconsider_negotiations<K: Clone>(
+    base: &[Proposal<K>],
+    profiles: &[CircularProfile],
     previous_negotiation_of_agent: HashMap<usize, usize>,
-    previous_negotiations: HashMap<usize, Negotiation>,
-) -> (HashMap<usize, usize>, HashMap<usize, Negotiation>) {
+    previous_negotiations: HashMap<usize, Negotiation<K>>,
+) -> (HashMap<usize, usize>, HashMap<usize, Negotiation<K>>) {
     let (mut new_negotiation_of_agent, mut new_negotiations) =
         organize_negotiations(base, profiles);
 
@@ -934,26 +1168,20 @@ fn reconsider_negotiations(
         };
 
         for i in overlapping {
-            dbg!(i);
             if let Some(prev_parent) = merge_new_negotiation_into.get(i).copied() {
-                // assert!(!merge_new_negotiation_into.contains_key(&prev_parent));
-                if merge_new_negotiation_into.contains_key(&prev_parent) {
-                    dbg!(prev_parent);
-                    dbg!(&merge_new_negotiation_into);
-                    assert!(false);
-                }
+                assert!(
+                    !merge_new_negotiation_into.contains_key(&prev_parent),
+                    "Inconsistent merge parent {prev_parent}: {merge_new_negotiation_into:?}"
+                );
 
-                dbg!((prev_parent, merge_all_into));
                 if prev_parent != merge_all_into {
                     merge_new_negotiation_into.insert(prev_parent, merge_all_into);
                 }
             }
 
             if *i == merge_all_into {
-                dbg!(merge_all_into);
                 merge_new_negotiation_into.remove(&merge_all_into);
             } else {
-                dbg!((*i, merge_all_into));
                 merge_new_negotiation_into.insert(*i, merge_all_into);
             }
         }
@@ -962,14 +1190,11 @@ fn reconsider_negotiations(
     let mut count = 0;
     let mut inconsistent = true;
     while inconsistent {
-        // TODO(@mxgrey): Remove the counting and assertion after testing
         count += 1;
-        // assert!(count < 1_000_000);
-        if count > 1_000_000 {
-            println!("Unable to achieve a consistent renegotiation");
-            dbg!(&merge_new_negotiation_into);
-            assert!(false);
-        }
+        assert!(
+            count <= 1_000_000,
+            "Unable to achieve a consistent renegotiation: {merge_new_negotiation_into:?}"
+        );
 
         inconsistent = false;
         let mut redirect = Vec::new();
@@ -1021,12 +1246,12 @@ fn reconsider_negotiations(
     (new_negotiation_of_agent, new_negotiations)
 }
 
-pub fn find_first_conflict(
-    mt_a: &MetaTrajectory<WaypointSE2, StateSippSE2<Cell>>,
+pub fn find_first_conflict<K: Clone>(
+    mt_a: &MetaTrajectory<WaypointSE2, StateSippSE2<K>>,
     profile_a: &CircularProfile,
-    mt_b: &MetaTrajectory<WaypointSE2, StateSippSE2<Cell>>,
+    mt_b: &MetaTrajectory<WaypointSE2, StateSippSE2<K>>,
     profile_b: &CircularProfile,
-) -> Option<DecisionRangePair> {
+) -> Option<DecisionRangePair<K>> {
     let (traj_a, traj_b) = (&mt_a.trajectory, &mt_b.trajectory);
 
     if !BoundingBox::for_trajectory(profile_a, traj_a)
@@ -1083,10 +1308,6 @@ pub fn find_first_conflict(
             conflict_distance_squared,
         ) {
             return Some((mt_a.get_decision_range(i_a), mt_b.get_decision_range(i_b)));
-            // return dbg!(Some((
-            //     mt_a.get_decision_range(i_a),
-            //     mt_b.get_decision_range(i_b),
-            // )));
         }
 
         if wp1_a.time < wp1_b.time {
@@ -1105,18 +1326,18 @@ pub fn find_first_conflict(
     None
 }
 
-fn find_pre_initial_conflict(
-    mt_a: &MetaTrajectory<WaypointSE2, StateSippSE2<Cell>>,
+fn find_pre_initial_conflict<K: Clone>(
+    mt_a: &MetaTrajectory<WaypointSE2, StateSippSE2<K>>,
     profile_a: &CircularProfile,
-    mt_b: &MetaTrajectory<WaypointSE2, StateSippSE2<Cell>>,
+    mt_b: &MetaTrajectory<WaypointSE2, StateSippSE2<K>>,
     profile_b: &CircularProfile,
-) -> Option<DecisionRangePair> {
+) -> Option<DecisionRangePair<K>> {
     let (mt_a, profile_a, wp_b, profile_b, swapped) = {
         if mt_a.trajectory.initial_motion_time() < mt_b.trajectory.initial_motion_time() {
             (
                 mt_a,
                 profile_a,
-                mt_b.trajectory.initial_motion().clone(),
+                *mt_b.trajectory.initial_motion(),
                 profile_b,
                 false,
             )
@@ -1124,7 +1345,7 @@ fn find_pre_initial_conflict(
             (
                 mt_b,
                 profile_b,
-                mt_a.trajectory.initial_motion().clone(),
+                *mt_a.trajectory.initial_motion(),
                 profile_a,
                 true,
             )
@@ -1134,10 +1355,7 @@ fn find_pre_initial_conflict(
     };
 
     let (i_a, t0) =
-        match find_spillover_conflict(mt_a.trajectory.iter(), profile_a, wp_b, profile_b, false) {
-            Some(i_a) => i_a,
-            None => return None,
-        };
+        find_spillover_conflict(mt_a.trajectory.iter(), profile_a, wp_b, profile_b, false)?;
 
     let mut range_a = mt_a.get_decision_range(i_a);
     let mut range_b = DecisionRange::Before(mt_b.initial_state.clone(), t0);
@@ -1146,15 +1364,14 @@ fn find_pre_initial_conflict(
     }
 
     Some((range_a, range_b))
-    // dbg!(Some((range_a, range_b)))
 }
 
-fn find_post_finish_conflict(
-    mt_a: &MetaTrajectory<WaypointSE2, StateSippSE2<Cell>>,
+fn find_post_finish_conflict<K: Clone>(
+    mt_a: &MetaTrajectory<WaypointSE2, StateSippSE2<K>>,
     profile_a: &CircularProfile,
-    mt_b: &MetaTrajectory<WaypointSE2, StateSippSE2<Cell>>,
+    mt_b: &MetaTrajectory<WaypointSE2, StateSippSE2<K>>,
     profile_b: &CircularProfile,
-) -> Option<DecisionRangePair> {
+) -> Option<DecisionRangePair<K>> {
     let (mt_a, profile_a, mt_b, profile_b, swapped) = {
         if mt_b.trajectory.finish_motion_time() < mt_a.trajectory.finish_motion_time() {
             (mt_a, profile_a, mt_b, profile_b, false)
@@ -1165,24 +1382,18 @@ fn find_post_finish_conflict(
         }
     };
 
-    let wp_b = mt_b.trajectory.finish_motion().clone();
+    let wp_b = *mt_b.trajectory.finish_motion();
 
     let (i_a, tf) =
-        match find_spillover_conflict(mt_a.trajectory.iter(), profile_a, wp_b, profile_b, true) {
-            Some(i_a) => i_a,
-            None => return None,
-        };
+        find_spillover_conflict(mt_a.trajectory.iter(), profile_a, wp_b, profile_b, true)?;
 
-    // dbg!((relative_i_a, i_a));
     let mut range_a = mt_a.get_decision_range(i_a);
-    // let mut range_b = mt_b.get_decision_range(mt_b.trajectory.len());
-    let mut range_b = DecisionRange::After(mt_b.final_state, tf);
+    let mut range_b = DecisionRange::After(mt_b.final_state.clone(), tf);
     if swapped {
         std::mem::swap(&mut range_a, &mut range_b);
     }
 
     Some((range_a, range_b))
-    // dbg!(Some((range_a, range_b)))
 }
 
 fn find_spillover_conflict(
@@ -1206,10 +1417,8 @@ fn find_spillover_conflict(
             if wp1_a.time < wp_b.time {
                 continue;
             }
-        } else {
-            if wp_b.time < wp0_a.time {
-                break;
-            }
+        } else if wp_b.time < wp0_a.time {
+            break;
         }
 
         let (wp0_b, wp1_b) = if trailing {
@@ -1231,16 +1440,259 @@ fn find_spillover_conflict(
         ) {
             return Some((i_a, t));
         }
-        // if have_conflict(
-        //     dbg!((&wp0_a, &wp1_a)), None, profile_a,
-        //     dbg!((&wp0_b, &wp1_b)), Some(bb_b), profile_b,
-        //     conflict_distance_squared,
-        // ) {
-        //     dbg!();
-        //     return Some(i_a);
-        // }
-        // dbg!();
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        graph::SimpleGraph,
+        motion::{
+            r2::Point,
+            se2::{Orientation, WaypointSE2},
+            Trajectory,
+        },
+    };
+
+    fn make_cross_graph() -> SharedGraph<SimpleGraph<Point, ()>> {
+        // 5-node cross:
+        //        3 (0, 3)
+        //          |
+        // 0 (-3,0)-2(0,0)-1 (3,0)
+        //          |
+        //        4 (0,-3)
+        let vertices = vec![
+            Point::new(-3.0, 0.0),
+            Point::new(3.0, 0.0),
+            Point::new(0.0, 0.0),
+            Point::new(0.0, 3.0),
+            Point::new(0.0, -3.0),
+        ];
+        let mut edges = vec![vec![]; vertices.len()];
+        for &(a, b) in &[(0, 2), (2, 1), (4, 2), (2, 3)] {
+            edges[a].push((b, ()));
+            edges[b].push((a, ()));
+        }
+        SharedGraph::new(SimpleGraph::new(vertices, edges))
+    }
+
+    #[test]
+    fn test_negotiate_graph_crossing_agents() {
+        let graph = make_cross_graph();
+        let profile = CircularProfile::new(0.45, 0.0, 0.0).unwrap();
+        let extrapolator =
+            DifferentialDriveLineFollow::new(1.0, 180_f64.to_radians()).unwrap();
+
+        let agents = vec![
+            NegotiationAgent::new(
+                "eastbound",
+                graph.clone(),
+                StartSE2 {
+                    time: TimePoint::zero(),
+                    key: 0,
+                    orientation: Orientation::from_angle(0.0),
+                },
+                GoalSE2::new(1),
+                profile,
+                extrapolator,
+            ),
+            NegotiationAgent::new(
+                "northbound",
+                graph.clone(),
+                StartSE2 {
+                    time: TimePoint::zero(),
+                    key: 4,
+                    orientation: Orientation::from_angle(std::f64::consts::FRAC_PI_2),
+                },
+                GoalSE2::new(3),
+                profile,
+                extrapolator,
+            ),
+        ];
+
+        let options = NegotiationOptions::default()
+            .with_queue_length_limit(Some(5_000))
+            .with_max_iterations(200);
+        let (sol, _arena, name_map) = negotiate_graph(&agents, &options).expect("should solve");
+
+        assert_eq!(sol.proposals.len(), 2);
+        assert_eq!(name_map.get(&0).map(String::as_str), Some("eastbound"));
+        assert_eq!(name_map.get(&1).map(String::as_str), Some("northbound"));
+
+        // Verify the final proposals are completely conflict-free.
+        let profiles = vec![profile; 2];
+        assert!(find_conflicts(&sol.proposals, &profiles).is_empty());
+    }
+
+    #[test]
+    fn test_negotiate_graph_directed_loop() {
+        // Directed 4-node square loop: 0 -> 1 -> 2 -> 3 -> 0
+        let vertices = vec![
+            Point::new(0.0, 0.0),
+            Point::new(3.0, 0.0),
+            Point::new(3.0, 3.0),
+            Point::new(0.0, 3.0),
+        ];
+        let edges = vec![vec![(1, ())], vec![(2, ())], vec![(3, ())], vec![(0, ())]];
+        let graph = SharedGraph::new(SimpleGraph::new(vertices, edges));
+        let profile = CircularProfile::new(0.45, 0.0, 0.0).unwrap();
+        let extrapolator =
+            DifferentialDriveLineFollow::new(1.0, 180_f64.to_radians()).unwrap();
+
+        let agents = vec![
+            NegotiationAgent::new(
+                "a",
+                graph.clone(),
+                StartSE2 {
+                    time: TimePoint::zero(),
+                    key: 0,
+                    orientation: Orientation::from_angle(0.0),
+                },
+                GoalSE2::new(2),
+                profile,
+                extrapolator,
+            ),
+            NegotiationAgent::new(
+                "b",
+                graph.clone(),
+                StartSE2 {
+                    time: TimePoint::zero(),
+                    key: 1,
+                    orientation: Orientation::from_angle(std::f64::consts::FRAC_PI_2),
+                },
+                GoalSE2::new(3),
+                profile,
+                extrapolator,
+            ),
+        ];
+
+        let (sol, _, _) =
+            negotiate_graph(&agents, &NegotiationOptions::default()).expect("should solve");
+        let profiles = vec![profile; 2];
+        assert!(find_conflicts(&sol.proposals, &profiles).is_empty());
+    }
+
+    #[test]
+    fn test_negotiate_graph_cancelled() {
+        let graph = make_cross_graph();
+        let profile = CircularProfile::new(0.45, 0.0, 0.0).unwrap();
+        let extrapolator =
+            DifferentialDriveLineFollow::new(1.0, 180_f64.to_radians()).unwrap();
+
+        let agents = vec![NegotiationAgent::new(
+            "a",
+            graph,
+            StartSE2 {
+                time: TimePoint::zero(),
+                key: 0,
+                orientation: Orientation::from_angle(0.0),
+            },
+            GoalSE2::new(1),
+            profile,
+            extrapolator,
+        )];
+
+        let cancel = Cancellation::new();
+        cancel.cancel();
+        let options = NegotiationOptions::default().with_cancellation(cancel);
+
+        let result = negotiate_graph(&agents, &options);
+        assert!(matches!(result, Err(NegotiationError::Cancelled)));
+    }
+
+    #[test]
+    fn test_negotiate_graph_conflicting_endpoints() {
+        let graph = make_cross_graph();
+        let profile = CircularProfile::new(0.45, 0.0, 0.0).unwrap();
+        let extrapolator =
+            DifferentialDriveLineFollow::new(1.0, 180_f64.to_radians()).unwrap();
+
+        // Both agents share the same goal vertex 2.
+        let agents = vec![
+            NegotiationAgent::new(
+                "a",
+                graph.clone(),
+                StartSE2 {
+                    time: TimePoint::zero(),
+                    key: 0,
+                    orientation: Orientation::from_angle(0.0),
+                },
+                GoalSE2::new(2),
+                profile,
+                extrapolator,
+            ),
+            NegotiationAgent::new(
+                "b",
+                graph,
+                StartSE2 {
+                    time: TimePoint::zero(),
+                    key: 1,
+                    orientation: Orientation::from_angle(0.0),
+                },
+                GoalSE2::new(2),
+                profile,
+                extrapolator,
+            ),
+        ];
+
+        let result = negotiate_graph(&agents, &NegotiationOptions::default());
+        assert!(matches!(result, Err(NegotiationError::ConflictingEndpoints(_))));
+    }
+
+    #[test]
+    fn test_negotiate_graph_with_base_obstacle() {
+        // Two routes from 0 (0,0) to 3 (6,0):
+        //   direct via 1 (3,0)
+        //   detour via 2 (3,3)
+        let vertices = vec![
+            Point::new(0.0, 0.0),
+            Point::new(3.0, 0.0),
+            Point::new(3.0, 3.0),
+            Point::new(6.0, 0.0),
+        ];
+        let mut edges = vec![vec![]; vertices.len()];
+        for &(a, b) in &[(0, 1), (1, 3), (0, 2), (2, 3)] {
+            edges[a].push((b, ()));
+            edges[b].push((a, ()));
+        }
+        let graph = SharedGraph::new(SimpleGraph::new(vertices, edges));
+        let profile = CircularProfile::new(0.45, 0.0, 0.0).unwrap();
+        let extrapolator =
+            DifferentialDriveLineFollow::new(1.0, 180_f64.to_radians()).unwrap();
+
+        // Place an indefinite static obstacle at vertex 1 (3, 0).
+        let blocker_traj = Trajectory::from_iter([
+            WaypointSE2::new(TimePoint::zero(), 3.0, 0.0, 0.0),
+            WaypointSE2::new(TimePoint::from_secs_f64(1.0), 3.0, 0.0, 0.0),
+        ])
+        .unwrap()
+        .with_indefinite_initial_time(true)
+        .with_indefinite_finish_time(true);
+        let blocker = DynamicCircularObstacle::new(profile).with_trajectory(Some(blocker_traj));
+
+        let agents = vec![NegotiationAgent::new(
+            "a",
+            graph,
+            StartSE2 {
+                time: TimePoint::zero(),
+                key: 0,
+                orientation: Orientation::from_angle(0.0),
+            },
+            GoalSE2::new(3),
+            profile,
+            extrapolator,
+        )];
+
+        let options = NegotiationOptions::default().with_base_obstacles(vec![blocker]);
+        let (sol, _, _) = negotiate_graph(&agents, &options).expect("should detour around blocker");
+        let visited_detour = sol.proposals[&0]
+            .meta
+            .trajectory
+            .iter()
+            .any(|wp| (wp.point() - Point::new(3.0, 3.0)).norm() < 1e-3);
+        assert!(visited_detour, "agent should detour through (3, 3)");
+    }
 }
