@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
-*/
+ */
 
 use super::{r2::Positioned, se2::MaybeOriented, timed, Interpolation};
 use arrayvec::ArrayVec;

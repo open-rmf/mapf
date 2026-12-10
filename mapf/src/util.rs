@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
-*/
+ */
 
 pub(crate) fn triangular_for<Item>(
     iterable: impl Iterator<Item = Item> + Clone,

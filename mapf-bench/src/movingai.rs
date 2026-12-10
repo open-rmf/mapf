@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
-*/
+ */
 
 //! This module contains a simple parser for the movingai benchmarks.
 //! This benchmark is widely seen as the de-facto mapf benchmark.

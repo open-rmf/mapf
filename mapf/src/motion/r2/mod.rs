@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
-*/
+ */
 
 pub type Position = nalgebra::geometry::Point2<f64>;
 pub type Point = Position;

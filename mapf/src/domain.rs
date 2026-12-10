@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
-*/
+ */
 
 /// A domain that is being planned over must, at a minimum, specify a type for
 /// its state representation and a type for errors that may occur while using
