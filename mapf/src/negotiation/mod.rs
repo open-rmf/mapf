@@ -393,7 +393,9 @@ where
             return Err(NegotiationError::Cancelled);
         }
         let mut dyn_env = DynamicEnvironment::new(a.profile);
-        dyn_env.obstacles.extend(options.base_obstacles.iter().cloned());
+        dyn_env
+            .obstacles
+            .extend(options.base_obstacles.iter().cloned());
         let environment = Arc::new(CcbsEnvironment::new(Arc::new(dyn_env)));
         let sipp = SippSE2::new_sipp_se2(
             a.activity_graph.clone(),
@@ -1483,8 +1485,7 @@ mod tests {
     fn test_negotiate_graph_crossing_agents() {
         let graph = make_cross_graph();
         let profile = CircularProfile::new(0.45, 0.0, 0.0).unwrap();
-        let extrapolator =
-            DifferentialDriveLineFollow::new(1.0, 180_f64.to_radians()).unwrap();
+        let extrapolator = DifferentialDriveLineFollow::new(1.0, 180_f64.to_radians()).unwrap();
 
         let agents = vec![
             NegotiationAgent::new(
@@ -1539,8 +1540,7 @@ mod tests {
         let edges = vec![vec![(1, ())], vec![(2, ())], vec![(3, ())], vec![(0, ())]];
         let graph = SharedGraph::new(SimpleGraph::new(vertices, edges));
         let profile = CircularProfile::new(0.45, 0.0, 0.0).unwrap();
-        let extrapolator =
-            DifferentialDriveLineFollow::new(1.0, 180_f64.to_radians()).unwrap();
+        let extrapolator = DifferentialDriveLineFollow::new(1.0, 180_f64.to_radians()).unwrap();
 
         let agents = vec![
             NegotiationAgent::new(
@@ -1579,8 +1579,7 @@ mod tests {
     fn test_negotiate_graph_cancelled() {
         let graph = make_cross_graph();
         let profile = CircularProfile::new(0.45, 0.0, 0.0).unwrap();
-        let extrapolator =
-            DifferentialDriveLineFollow::new(1.0, 180_f64.to_radians()).unwrap();
+        let extrapolator = DifferentialDriveLineFollow::new(1.0, 180_f64.to_radians()).unwrap();
 
         let agents = vec![NegotiationAgent::new(
             "a",
@@ -1607,8 +1606,7 @@ mod tests {
     fn test_negotiate_graph_conflicting_endpoints() {
         let graph = make_cross_graph();
         let profile = CircularProfile::new(0.45, 0.0, 0.0).unwrap();
-        let extrapolator =
-            DifferentialDriveLineFollow::new(1.0, 180_f64.to_radians()).unwrap();
+        let extrapolator = DifferentialDriveLineFollow::new(1.0, 180_f64.to_radians()).unwrap();
 
         // Both agents share the same goal vertex 2.
         let agents = vec![
@@ -1639,7 +1637,10 @@ mod tests {
         ];
 
         let result = negotiate_graph(&agents, &NegotiationOptions::default());
-        assert!(matches!(result, Err(NegotiationError::ConflictingEndpoints(_))));
+        assert!(matches!(
+            result,
+            Err(NegotiationError::ConflictingEndpoints(_))
+        ));
     }
 
     #[test]
@@ -1660,8 +1661,7 @@ mod tests {
         }
         let graph = SharedGraph::new(SimpleGraph::new(vertices, edges));
         let profile = CircularProfile::new(0.45, 0.0, 0.0).unwrap();
-        let extrapolator =
-            DifferentialDriveLineFollow::new(1.0, 180_f64.to_radians()).unwrap();
+        let extrapolator = DifferentialDriveLineFollow::new(1.0, 180_f64.to_radians()).unwrap();
 
         // Place an indefinite static obstacle at vertex 1 (3, 0).
         let blocker_traj = Trajectory::from_iter([
