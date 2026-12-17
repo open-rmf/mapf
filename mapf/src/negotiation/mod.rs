@@ -345,19 +345,17 @@ where
     triangular_for(agents.iter(), |a, b| {
         let min_dist_squared = a.profile.conflict_distance_squared_for(&b.profile);
 
-        if a.start.time == b.start.time {
-            if let (Some(va), Some(vb)) = (
-                a.activity_graph.vertex(&a.start.key),
-                b.activity_graph.vertex(&b.start.key),
-            ) {
-                let pa = va.borrow().point();
-                let pb = vb.borrow().point();
-                if (pa - pb).norm_squared() < min_dist_squared {
-                    endpoint_conflicts.insert(
-                        a.name.clone().min(b.name.clone()),
-                        a.name.clone().max(b.name.clone()),
-                    );
-                }
+        if let (Some(va), Some(vb)) = (
+            a.activity_graph.vertex(&a.start.key),
+            b.activity_graph.vertex(&b.start.key),
+        ) {
+            let pa = va.borrow().point();
+            let pb = vb.borrow().point();
+            if (pa - pb).norm_squared() < min_dist_squared {
+                endpoint_conflicts.insert(
+                    a.name.clone().min(b.name.clone()),
+                    a.name.clone().max(b.name.clone()),
+                );
             }
         }
 
@@ -603,14 +601,25 @@ where
 
                     let agent = &agents[concede.agent];
                     // Replan for the conceding agent with this constraint added
-                    let mut search = match planners[concede.agent]
+                    let configured = match planners[concede.agent]
                         .clone()
                         .configure(|config| config.modify_environment(|_| Ok(environment.clone())))
-                        .unwrap()
-                        .plan(
-                            agent.start.clone(),
-                            agent.goal.clone().with_minimum_time(Some(finish_time)),
-                        ) {
+                    {
+                        Ok(planner) => planner,
+                        Err(_) => {
+                            let mut failed_node = top.node.clone();
+                            failed_node.conceded = Some(concede.agent);
+                            failed_node.environment = environment;
+                            failed_node.outcome = NodeOutcome::Impossible;
+                            arena.push(failed_node);
+                            continue;
+                        }
+                    };
+
+                    let mut search = match configured.plan(
+                        agent.start.clone(),
+                        agent.goal.clone().with_minimum_time(Some(finish_time)),
+                    ) {
                         Ok(search) => search,
                         Err(_) => {
                             let mut failed_node = top.node.clone();
@@ -622,12 +631,12 @@ where
                         }
                     };
 
-                    let solution = match search.solve().unwrap() {
-                        SearchStatus::Solved(solution) => solution,
-                        SearchStatus::Incomplete if cancel.is_cancelled() => {
+                    let solution = match search.solve() {
+                        Ok(SearchStatus::Solved(solution)) => solution,
+                        Ok(SearchStatus::Incomplete) if cancel.is_cancelled() => {
                             return Err(NegotiationError::Cancelled);
                         }
-                        SearchStatus::Impossible => {
+                        Ok(SearchStatus::Impossible) | Err(_) => {
                             let mut failed_node = top.node.clone();
                             failed_node.conceded = Some(concede.agent);
                             failed_node.environment = environment;
@@ -635,7 +644,7 @@ where
                             arena.push(failed_node);
                             continue;
                         }
-                        SearchStatus::Incomplete => {
+                        Ok(SearchStatus::Incomplete) => {
                             let mut failed_node = top.node.clone();
                             failed_node.conceded = Some(concede.agent);
                             failed_node.environment = environment;
@@ -645,10 +654,19 @@ where
                         }
                     };
 
-                    let mt = solution
+                    let mt = match solution
                         .make_trajectory_or_hold::<WaypointSE2>(options.hold_duration)
-                        .unwrap()
-                        .with_indefinite_finish_time(true);
+                    {
+                        Ok(mt) => mt.with_indefinite_finish_time(true),
+                        Err(_) => {
+                            let mut failed_node = top.node.clone();
+                            failed_node.conceded = Some(concede.agent);
+                            failed_node.environment = environment;
+                            failed_node.outcome = NodeOutcome::Impossible;
+                            arena.push(failed_node);
+                            continue;
+                        }
+                    };
                     let cost = solution.total_cost;
 
                     let mut proposals = top.node.proposals.clone();
@@ -874,13 +892,7 @@ impl<K: Clone + Eq + Hash> NegotiationNode<K> {
                 .iter()
                 .map(|i| (*i, ideal[*i].clone()))
                 .collect(),
-            environment: {
-                let mut env = CcbsEnvironment::new(base_env);
-                for i in &root.participants {
-                    env.overlay_trajectory(*i, None).ok();
-                }
-                env
-            },
+            environment: CcbsEnvironment::new(base_env),
             conceded: None,
             keys: HashSet::new(),
             cost,
@@ -1694,5 +1706,199 @@ mod tests {
             .iter()
             .any(|wp| (wp.point() - Point::new(3.0, 3.0)).norm() < 1e-3);
         assert!(visited_detour, "agent should detour through (3, 3)");
+    }
+
+    #[test]
+    fn test_negotiate_graph_with_base_obstacle_during_cbs() {
+        // Two crossing agents that force CBS negotiation, plus a static base
+        // obstacle at vertex 5 (3, 0) that sits on the lower bypass route.
+        //
+        //   0 (0, 3) --- 1 (3, 3) --- 2 (6, 3)
+        //      |            |            |
+        //   3 (0, 0) --- 5 (3, 0) --- 4 (6, 0)
+        //      |            |            |
+        //   6 (0,-3) --- 7 (3,-3) --- 8 (6,-3)
+        let vertices = vec![
+            Point::new(0.0, 3.0),
+            Point::new(3.0, 3.0),
+            Point::new(6.0, 3.0),
+            Point::new(0.0, 0.0),
+            Point::new(6.0, 0.0),
+            Point::new(3.0, 0.0),
+            Point::new(0.0, -3.0),
+            Point::new(3.0, -3.0),
+            Point::new(6.0, -3.0),
+        ];
+        let mut edges = vec![vec![]; vertices.len()];
+        for &(a, b) in &[
+            (0, 1),
+            (1, 2),
+            (3, 5),
+            (5, 4),
+            (6, 7),
+            (7, 8),
+            (0, 3),
+            (3, 6),
+            (1, 5),
+            (5, 7),
+            (2, 4),
+            (4, 8),
+        ] {
+            edges[a].push((b, ()));
+            edges[b].push((a, ()));
+        }
+        let graph = SharedGraph::new(SimpleGraph::new(vertices, edges));
+        let profile = CircularProfile::new(0.45, 0.0, 0.0).unwrap();
+        let extrapolator = DifferentialDriveLineFollow::new(1.0, 180_f64.to_radians()).unwrap();
+
+        let blocker_pos = Point::new(3.0, 0.0);
+        let blocker_traj = Trajectory::from_iter([
+            WaypointSE2::new(TimePoint::zero(), blocker_pos.x, blocker_pos.y, 0.0),
+            WaypointSE2::new(
+                TimePoint::from_secs_f64(1.0),
+                blocker_pos.x,
+                blocker_pos.y,
+                0.0,
+            ),
+        ])
+        .unwrap()
+        .with_indefinite_initial_time(true)
+        .with_indefinite_finish_time(true);
+        let blocker = DynamicCircularObstacle::new(profile).with_trajectory(Some(blocker_traj));
+
+        // Agent 0 and Agent 1 swap along the top row (0 <-> 2), forcing CBS
+        // negotiation. Without the fix in NegotiationNode::from_root, participant
+        // index 0 would mask out `base_obstacles[0]` at (3, 0) during CBS.
+        let agents = vec![
+            NegotiationAgent::new(
+                "eastbound",
+                graph.clone(),
+                StartSE2 {
+                    time: TimePoint::zero(),
+                    key: 0,
+                    orientation: Orientation::from_angle(0.0),
+                },
+                GoalSE2::new(2),
+                profile,
+                extrapolator,
+            ),
+            NegotiationAgent::new(
+                "westbound",
+                graph,
+                StartSE2 {
+                    time: TimePoint::zero(),
+                    key: 2,
+                    orientation: Orientation::from_angle(std::f64::consts::PI),
+                },
+                GoalSE2::new(0),
+                profile,
+                extrapolator,
+            ),
+        ];
+
+        let options = NegotiationOptions::default()
+            .with_queue_length_limit(Some(5_000))
+            .with_max_iterations(200)
+            .with_base_obstacles(vec![blocker]);
+        let (sol, arena, _) =
+            negotiate_graph(&agents, &options).expect("should solve around base obstacle");
+        assert!(
+            !arena.is_empty(),
+            "agents should have negotiated through CBS"
+        );
+        let profiles = vec![profile; 2];
+        assert!(find_conflicts(&sol.proposals, &profiles).is_empty());
+
+        let min_clearance = profile.footprint_radius() * 2.0 - 1e-3;
+        for (idx, proposal) in &sol.proposals {
+            for wp in proposal.meta.trajectory.iter() {
+                let dist = (wp.point() - blocker_pos).norm();
+                assert!(
+                    dist >= min_clearance,
+                    "agent {idx} collided with base_obstacle at {:?} (dist={dist:.3})",
+                    wp.point()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_negotiate_graph_conflicting_starts_different_times() {
+        let graph = make_cross_graph();
+        let profile = CircularProfile::new(0.45, 0.0, 0.0).unwrap();
+        let extrapolator = DifferentialDriveLineFollow::new(1.0, 180_f64.to_radians()).unwrap();
+
+        // Both agents share start vertex 0, even though their start times differ.
+        let agents = vec![
+            NegotiationAgent::new(
+                "early",
+                graph.clone(),
+                StartSE2 {
+                    time: TimePoint::zero(),
+                    key: 0,
+                    orientation: Orientation::from_angle(0.0),
+                },
+                GoalSE2::new(1),
+                profile,
+                extrapolator,
+            ),
+            NegotiationAgent::new(
+                "late",
+                graph,
+                StartSE2 {
+                    time: TimePoint::from_secs_f64(5.0),
+                    key: 0,
+                    orientation: Orientation::from_angle(0.0),
+                },
+                GoalSE2::new(3),
+                profile,
+                extrapolator,
+            ),
+        ];
+
+        let result = negotiate_graph(&agents, &NegotiationOptions::default());
+        assert!(matches!(
+            result,
+            Err(NegotiationError::ConflictingEndpoints(_))
+        ));
+    }
+
+    #[test]
+    fn test_planner_cancellation_mid_search() {
+        let graph = make_cross_graph();
+        let profile = CircularProfile::new(0.45, 0.0, 0.0).unwrap();
+        let extrapolator = DifferentialDriveLineFollow::new(1.0, 180_f64.to_radians()).unwrap();
+        let env = Arc::new(CcbsEnvironment::new(Arc::new(DynamicEnvironment::new(
+            profile,
+        ))));
+        let sipp = SippSE2::new_sipp_se2(
+            graph.clone(),
+            graph,
+            extrapolator,
+            env,
+            TravelEffortCost::default(),
+        )
+        .unwrap();
+
+        let cancel = Cancellation::new();
+        let planner =
+            Planner::new(AStarConnect(sipp)).with_halting((QueueLengthLimit(None), cancel.clone()));
+
+        let mut search = planner
+            .plan(
+                StartSE2 {
+                    time: TimePoint::zero(),
+                    key: 0,
+                    orientation: Orientation::from_angle(0.0),
+                },
+                GoalSE2::new(1),
+            )
+            .unwrap();
+
+        // Take one search step before cancelling, then cancel and verify solve()
+        // aborts cleanly with SearchStatus::Incomplete.
+        assert!(matches!(search.step().unwrap(), SearchStatus::Incomplete));
+        cancel.cancel();
+        assert!(matches!(search.solve().unwrap(), SearchStatus::Incomplete));
     }
 }
