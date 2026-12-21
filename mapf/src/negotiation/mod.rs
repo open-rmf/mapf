@@ -247,6 +247,14 @@ pub fn negotiate_with_options(
     ),
     NegotiationError<Cell>,
 > {
+    if options
+        .cancellation
+        .as_ref()
+        .is_some_and(Cancellation::is_cancelled)
+    {
+        return Err(NegotiationError::Cancelled);
+    }
+
     let cs = scenario.cell_size;
     let mut conflicts = HashMap::new();
     triangular_for(scenario.agents.iter(), |(n_a, a), (n_b, b)| {
@@ -285,6 +293,13 @@ pub fn negotiate_with_options(
 
     let mut agents = Vec::with_capacity(scenario.agents.len());
     for (name, a) in &scenario.agents {
+        if options
+            .cancellation
+            .as_ref()
+            .is_some_and(Cancellation::is_cancelled)
+        {
+            return Err(NegotiationError::Cancelled);
+        }
         let profile = CircularProfile::new(a.radius, 0.0, 0.0)
             .map_err(|err| NegotiationError::PlanningImpossible(format!("{err:?}")))?;
         let accessibility = Arc::new(Accessibility::new(grid.clone(), a.radius));
@@ -476,6 +491,7 @@ where
             queue.insert(QueueEntry::new(root));
 
             let mut solution = None;
+            let mut last_replan_error: Option<String> = None;
             let mut iters = 0;
             while !queue.is_empty() {
                 if cancel.is_cancelled() {
@@ -600,18 +616,23 @@ where
                     environment.set_mask(Some(concede.agent));
 
                     let agent = &agents[concede.agent];
+                    let mut push_failed = |environment, outcome| {
+                        let mut failed_node = top.node.clone();
+                        failed_node.conceded = Some(concede.agent);
+                        failed_node.environment = environment;
+                        failed_node.outcome = outcome;
+                        arena.push(failed_node);
+                    };
+
                     // Replan for the conceding agent with this constraint added
                     let configured = match planners[concede.agent]
                         .clone()
                         .configure(|config| config.modify_environment(|_| Ok(environment.clone())))
                     {
                         Ok(planner) => planner,
-                        Err(_) => {
-                            let mut failed_node = top.node.clone();
-                            failed_node.conceded = Some(concede.agent);
-                            failed_node.environment = environment;
-                            failed_node.outcome = NodeOutcome::Impossible;
-                            arena.push(failed_node);
+                        Err(err) => {
+                            last_replan_error = Some(format!("{err:?}"));
+                            push_failed(environment, NodeOutcome::Impossible);
                             continue;
                         }
                     };
@@ -621,12 +642,9 @@ where
                         agent.goal.clone().with_minimum_time(Some(finish_time)),
                     ) {
                         Ok(search) => search,
-                        Err(_) => {
-                            let mut failed_node = top.node.clone();
-                            failed_node.conceded = Some(concede.agent);
-                            failed_node.environment = environment;
-                            failed_node.outcome = NodeOutcome::Impossible;
-                            arena.push(failed_node);
+                        Err(err) => {
+                            last_replan_error = Some(format!("{err:?}"));
+                            push_failed(environment, NodeOutcome::Impossible);
                             continue;
                         }
                     };
@@ -636,20 +654,17 @@ where
                         Ok(SearchStatus::Incomplete) if cancel.is_cancelled() => {
                             return Err(NegotiationError::Cancelled);
                         }
-                        Ok(SearchStatus::Impossible) | Err(_) => {
-                            let mut failed_node = top.node.clone();
-                            failed_node.conceded = Some(concede.agent);
-                            failed_node.environment = environment;
-                            failed_node.outcome = NodeOutcome::Impossible;
-                            arena.push(failed_node);
+                        Ok(SearchStatus::Impossible) => {
+                            push_failed(environment, NodeOutcome::Impossible);
+                            continue;
+                        }
+                        Err(err) => {
+                            last_replan_error = Some(format!("{err:?}"));
+                            push_failed(environment, NodeOutcome::Impossible);
                             continue;
                         }
                         Ok(SearchStatus::Incomplete) => {
-                            let mut failed_node = top.node.clone();
-                            failed_node.conceded = Some(concede.agent);
-                            failed_node.environment = environment;
-                            failed_node.outcome = NodeOutcome::Incomplete;
-                            arena.push(failed_node);
+                            push_failed(environment, NodeOutcome::Incomplete);
                             continue;
                         }
                     };
@@ -658,12 +673,9 @@ where
                         .make_trajectory_or_hold::<WaypointSE2>(options.hold_duration)
                     {
                         Ok(mt) => mt.with_indefinite_finish_time(true),
-                        Err(_) => {
-                            let mut failed_node = top.node.clone();
-                            failed_node.conceded = Some(concede.agent);
-                            failed_node.environment = environment;
-                            failed_node.outcome = NodeOutcome::Impossible;
-                            arena.push(failed_node);
+                        Err(err) => {
+                            last_replan_error = Some(format!("{err:?}"));
+                            push_failed(environment, NodeOutcome::Impossible);
                             continue;
                         }
                     };
@@ -691,6 +703,8 @@ where
                     ideal[*i] = mt.clone();
                 }
                 solution_node = Some(solution);
+            } else if let Some(err) = last_replan_error {
+                return Err(NegotiationError::PlanningImpossible(err));
             } else {
                 // TODO(@mxgrey): Consider re-running the negotiation but
                 // without the base environment in order to identify which other
@@ -1900,5 +1914,37 @@ mod tests {
         assert!(matches!(search.step().unwrap(), SearchStatus::Incomplete));
         cancel.cancel();
         assert!(matches!(search.solve().unwrap(), SearchStatus::Incomplete));
+    }
+
+    #[test]
+    fn test_negotiate_with_options_cancelled_early() {
+        let mut agents = std::collections::BTreeMap::new();
+        let agent = Agent {
+            start: [0, 0],
+            yaw: 0.0,
+            goal: [1, 0],
+            radius: 0.45,
+            speed: 1.0,
+            spin: 180_f64.to_radians(),
+        };
+        // Intentionally give both agents identical endpoints: cancellation
+        // should short-circuit before endpoint checks and grid setup.
+        agents.insert("a".to_string(), agent);
+        agents.insert("b".to_string(), agent);
+
+        let scenario = Scenario {
+            agents,
+            obstacles: Vec::new(),
+            occupancy: HashMap::new(),
+            cell_size: 1.0,
+            camera_bounds: None,
+        };
+
+        let cancel = Cancellation::new();
+        cancel.cancel();
+        let options = NegotiationOptions::default().with_cancellation(cancel);
+
+        let result = negotiate_with_options(&scenario, &options);
+        assert!(matches!(result, Err(NegotiationError::Cancelled)));
     }
 }
