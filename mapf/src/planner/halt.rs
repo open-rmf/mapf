@@ -16,7 +16,13 @@
  */
 
 use crate::algorithm::{MinimumCostBound, QueueLength};
-use std::{ops::Fn, sync::Arc};
+use std::{
+    ops::Fn,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 /// A trait to define conditions in which a search should be halted. The
 /// settings can be changed in between calls to  Search::solve().
@@ -67,6 +73,59 @@ impl<Mem> Halt<Mem> for Interruptible {
         }
 
         return false;
+    }
+}
+
+/// A thread-safe cancellation flag backed by an [`Arc<AtomicBool>`].
+///
+/// When cancelled, any search using this halting condition will halt cleanly
+/// on its next check. Because it is backed by `Arc<AtomicBool>`, it is `Clone`,
+/// `Send`, and `Sync`, and can be shared across threads or cloned into multiple
+/// searches (for example, to abort stale planning sessions).
+#[derive(Debug, Default, Clone)]
+pub struct Cancellation(pub Arc<AtomicBool>);
+
+impl Cancellation {
+    /// Create a new, uncancelled flag.
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Wrap an existing `Arc<AtomicBool>` cancellation flag.
+    pub fn from_flag(flag: Arc<AtomicBool>) -> Self {
+        Self(flag)
+    }
+
+    /// Access the underlying `Arc<AtomicBool>`.
+    pub fn flag(&self) -> &Arc<AtomicBool> {
+        &self.0
+    }
+
+    /// Signal all searches sharing this flag to halt.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Reset the cancellation flag so future searches can run.
+    pub fn reset(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+
+    /// Returns `true` if cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl From<Arc<AtomicBool>> for Cancellation {
+    fn from(flag: Arc<AtomicBool>) -> Self {
+        Self(flag)
+    }
+}
+
+impl<Mem> Halt<Mem> for Cancellation {
+    fn halt(&mut self, _: &Mem) -> bool {
+        self.is_cancelled()
     }
 }
 
@@ -198,6 +257,39 @@ mod tests {
         for _ in 0..5 {
             assert!(!halting.halt(&FakeMem));
         }
+        assert!(halting.halt(&FakeMem));
+    }
+
+    #[test]
+    fn test_cancellation() {
+        let mut cancel = Cancellation::new();
+        let handle = cancel.clone();
+
+        assert!(!cancel.is_cancelled());
+        assert!(!cancel.halt(&FakeMem));
+
+        handle.cancel();
+        assert!(cancel.is_cancelled());
+        assert!(cancel.halt(&FakeMem));
+
+        handle.reset();
+        assert!(!cancel.is_cancelled());
+        assert!(!cancel.halt(&FakeMem));
+    }
+
+    #[test]
+    fn test_cancellation_from_flag_and_tuple() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let cancel = Cancellation::from_flag(flag.clone());
+        let mut halting = (cancel, QueueLengthLimit(Some(100)));
+
+        assert!(!halting.halt(&FakeMem));
+
+        let handle = std::thread::spawn(move || {
+            flag.store(true, Ordering::Release);
+        });
+        handle.join().unwrap();
+
         assert!(halting.halt(&FakeMem));
     }
 }
